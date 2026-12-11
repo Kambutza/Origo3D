@@ -1868,7 +1868,7 @@ body.phone.phone-pager-on .workspace > aside#propertiesPanel { padding-bottom: 3
     </div>
     <div id="layerTools">
     <div class="layer-picker">
-      <label>Objekt in dieser Ebene
+      <label>Objekt
         <select id="objectList"></select>
         <span id="objectNameRow" hidden><input id="objectName" type="text" maxlength="60" aria-label="Name des ausgewählten Objekts"></span>
       </label>
@@ -6792,7 +6792,7 @@ function renderDesignLayers() {
 function updatePropertiesContext(object) {
   const standardTextSelected = !gridSelected && layers[activeLayer].isBase && activeObject === standardObject;
   const context = propertiesContext || (gridSelected ? 'page' : object?.type === 'image' ? 'image' :
-    object?.type === 'text' ? 'text' : object ? 'object' : 'layers');
+    object?.type === 'text' ? 'text' : object ? 'object' : 'page');
   get('pageProperties').hidden = context !== 'page';
   get('snapSettings').hidden = context !== 'page';
   get('planSettings').hidden = context !== 'page';
@@ -24512,8 +24512,7 @@ window.addEventListener('error', event => {
     return button;
   };
   fitButton.before(
-    sectionButton('Seite & Raster', '<rect x="3" y="3" width="18" height="18" rx="1.5"/><path d="M9 3v18M15 3v18M3 9h18M3 15h18"/>', 'showPageProperties'),
-    sectionButton('Ebenen', '<path d="m3 8 9-4.5L21 8l-9 4.5z"/><path d="m3 12.5 9 4.5 9-4.5M3 16.5l9 4.5 9-4.5"/>', 'showLayerProperties'));
+    sectionButton('Seite & Raster', '<rect x="3" y="3" width="18" height="18" rx="1.5"/><path d="M9 3v18M15 3v18M3 9h18M3 15h18"/>', 'showPageProperties'));
   // Undo a zoom of the whole page by the phone itself (re-applying the viewport makes iOS return to 100 %).
   function resetPageZoom() {
     const meta = document.querySelector('meta[name="viewport"]');
@@ -24976,7 +24975,6 @@ window.addEventListener('error', event => {
       pagesButton()?.setAttribute('aria-pressed', 'true');
     } },
     { key: 'page', name: 'Blatteigenschaften', button: 'showPageProperties' },
-    { key: 'layers', name: 'Ebenen & Text', button: 'showLayerProperties' },
   ];
   const heading = get('propertiesHeading');
   for (const view of views) {
@@ -27552,6 +27550,10 @@ body.sheet-3d .paper { transform-style: preserve-3d; transition: transform .08s 
 .layout-object.is-plane-line :is(path, line, polyline) { stroke: #e8792f !important; stroke-dasharray: 8 4 !important; }
 #planeBanner { position: fixed; transform: translateX(-50%); z-index: 900; display: flex; align-items: center; gap: 10px; max-width: 92vw; padding: 7px 12px; border-radius: 10px; background: #fff4ea; border: 1px solid #e8792f; box-shadow: 0 4px 14px rgba(0,0,0,.12); font-size: .8rem; color: #5a3a1f; }
 #planeBanner[hidden] { display: none; }
+/* Ebenen-Funktion entfernt: kein Reiter, keine Auswahl „Aktive Ebene“, keine Ebenen-Verwaltung */
+#showLayerProperties, #layerProperties, #propertiesPanel .layer-picker:has(#layerList) { display: none !important; }
+#snapSettings #workPlaneCard { grid-column: 1 / -1; }
+#workPlaneCard .wp-planes { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 8px; }
 #workPlaneCard { margin-top: 14px; padding-top: 12px; border-top: 1px solid #e3e7ee; }
 #workPlaneCard h3 { margin: 0 0 6px; }
 #workPlaneCard .wp-text { font-size: .75rem; color: #5b6472; margin: 0 0 8px; }
@@ -28556,11 +28558,11 @@ const origo3d = (() => {
   const wpCard = document.createElement('div');
   wpCard.id = 'workPlaneCard';
   wpCard.innerHTML = '<h3>Arbeitsebene definieren</h3><p class="wp-text">Seite wählen und die Ebene wie eine Linie in die Draufsicht zeichnen. Die Linie legt Lage, Winkel und Länge des neuen Arbeitsblatts fest.</p>' +
-    '<div class="wp-sides">' + Object.entries(SIDES).map(([k, [name]]) => '<button type="button" data-side="' + k + '" aria-pressed="false">' + name + '</button>').join('') + '</div>' +
+    '<div class="wp-planes" role="group" aria-label="Zeichenblatt wählen"></div><div class="wp-sides">' + Object.entries(SIDES).map(([k, [name]]) => '<button type="button" data-side="' + k + '" aria-pressed="false">' + name + '</button>').join('') + '</div>' +
     '<div class="wp-info" hidden><div class="wp-grid"><label>Seite<input class="wp-side" readonly></label><label>X (mm)<input class="wp-x" readonly></label><label>Y (mm)<input class="wp-y" readonly></label>' +
     '<label>Winkel (°)<input class="wp-a" readonly></label><label>Länge (mm)<input class="wp-l" readonly></label></div>' +
     '<button type="button" class="wp-edit">Linie bearbeiten</button> <button type="button" class="wp-top">Zur Draufsicht</button></div>';
-  (document.getElementById('layerProperties') || document.body).append(wpCard);
+  (document.getElementById('snapSettings') || document.body).append(wpCard);
   let pendingSide = null, knownLines = new WeakSet();
   const allLines = () => layers.filter(l => !l.plane).flatMap(l => (l.objects || []).filter(o => o?.shape === 'line'));
   const toTop = () => { const base = layers.findIndex(l => !l.plane); if (activeLayer !== base) { activeLayer = base < 0 ? 0 : base; selectOnlyObject(-1); renderDesignLayers(); } };
@@ -28586,7 +28588,22 @@ const origo3d = (() => {
     wpCard.querySelectorAll('[data-side]').forEach(x => x.setAttribute('aria-pressed', 'false'));
     makePlaneFrom(fresh, side);
   }
+  let planesKey = '';
+  function fillPlaneList() {
+    const box = wpCard.querySelector('.wp-planes');
+    const items = [[layers.findIndex(l => !l.plane), 'Draufsicht'], ...layers.map((l, i) => [i, l.plane ? l.name : null]).filter(x => x[1])];
+    const key = items.map(x => x.join(':')).join('|') + '#' + activeLayer;
+    if (key === planesKey) return;
+    planesKey = key;
+    box.replaceChildren(...items.map(([i, name]) => {
+      const b = document.createElement('button'); b.type = 'button'; b.textContent = name;
+      b.setAttribute('aria-pressed', String(i === activeLayer || (name === 'Draufsicht' && !layers[activeLayer]?.plane)));
+      b.onclick = () => { activeLayer = Math.max(0, i); selectOnlyObject(-1); renderDesignLayers(); planeUi(); };
+      return b;
+    }));
+  }
   function fillPlaneCard() {
+    fillPlaneList();
     const pl = layers[activeLayer]?.plane, info = wpCard.querySelector('.wp-info');
     info.hidden = !pl;
     if (!pl) return;
