@@ -23561,6 +23561,7 @@ const origo3d = (() => {
   const ringKey = r => r.map(q => q[0].toFixed(2) + ',' + q[1].toFixed(2)).join(';');
   const boxHit = (A, B) => [0, 1, 2].every(k => A[0][k] < B[1][k] - 1e-6 && B[0][k] < A[1][k] - 1e-6);
   function build({ fallbackHeight = 0, flatHeight = 0, skip = null } = {}) {
+    try { syncPlanes(); } catch {}
     const W = page.width, H = page.height;
     const tris = [];
     const tri = (a, b, c, color) => tris.push({ a, b, c, color });
@@ -24388,9 +24389,18 @@ const origo3d = (() => {
       if (typeof recordDocumentHistory === 'function') recordDocumentHistory();
     }
     activeLayer = i; selectOnlyObject(-1); renderDesignLayers(); planeUi();
-    status.textContent = 'Vorderansicht: orange Linie = vordere Blattkante, Z 0. Darüber und darunter zeichnen.';
   }
   window.openFrontView = openFront;
+  // Vorderste Kante der Bauteile in der Draufsicht (ohne Bauteile: vordere Blattkante): dort liegt die Vorderansicht an
+  function frontEdgeY() {
+    let y = -Infinity;
+    for (const l of layers) if (!l.plane && l.visible) for (const o of l.objects || []) {
+      if (!o || o.type === 'text' || o.planeLine || subDepthOf(o) || !(o.extrude > 0 || o.solid3d === 'sphere')) continue;
+      const cx = o.x + o.width / 2, cy = o.y + o.height / 2, a = (o.rotation || 0) * Math.PI / 180;
+      y = Math.max(y, cy + Math.abs(o.width / 2 * Math.sin(a)) + Math.abs(o.height / 2 * Math.cos(a)));
+    }
+    return Number.isFinite(y) ? y : page.height;
+  }
   const planeBaseY = pl => pl.std ? page.height / 2 : page.height;
   // In einer Seitenansicht: Bauteile der Draufsicht mit Höhe angedeutet zeigen (nur zur Ansicht)
   function planeGhosts(pl, items) {
@@ -24426,6 +24436,7 @@ const origo3d = (() => {
     planeShadow.setAttribute('viewBox', '0 0 ' + page.width + ' ' + page.height);
     planeShadow.innerHTML = items.join('');
   }
+  let lastViewKey = '';
   function planeUi() {
     watchNewLine(); syncPlanes();
     const L = layers[activeLayer], inPlane = !!L?.plane;
@@ -24437,12 +24448,12 @@ const origo3d = (() => {
       el.classList.toggle('is-plane-line', !!o?.planeLine);
     }
     document.body.classList.toggle('plane-mode', inPlane);
-    planeBanner.hidden = !inPlane;
-    if (inPlane) {
-      planeBanner.querySelector('strong').textContent = L.name;
-      planeBanner.querySelector('span').textContent = L.plane.std ? 'Vorderansicht: orange Linie = vordere Blattkante = Z 0. Darunter ist minus. Angedeutet: Bauteile der Draufsicht.' : 'Seitenansicht: unten am Blatt = Z 0, links = Anfang der Linie. Hochziehen geht senkrecht von der Ebene weg.';
-      const r = (document.querySelector('.surface') || layerStage).getBoundingClientRect();
-      planeBanner.style.left = (r.left + r.width / 2) + 'px'; planeBanner.style.top = (r.top + 8) + 'px';
+    planeBanner.hidden = true;
+    // Hinweis zur Ansicht nur in der Statusleiste, einmal beim Wechsel der Ansicht
+    const viewKey = inPlane ? activeLayer + ':' + L.name : '';
+    if (viewKey !== lastViewKey) {
+      lastViewKey = viewKey;
+      if (inPlane) status.textContent = L.plane.std ? 'Vorderansicht: orange Linie = Z 0, darunter ist minus. Neue Bauteile liegen vorne direkt an den Bauteilen der Draufsicht an. Hell angedeutet: Bauteile der Draufsicht.' : L.name + ': unten am Blatt = Z 0, links = Anfang der Linie. Hochziehen geht senkrecht von der Ebene weg.';
     }
   }
   // Seite = Blickrichtung: man schaut von dieser Seite auf die Ebene; Hochziehen kommt auf den Betrachter zu
@@ -24479,7 +24490,7 @@ const origo3d = (() => {
   // Ebene folgt ihrer Linie: Linie verschieben, drehen oder Endpunkte ziehen bewegt die Ebene mit
   function syncPlanes() {
     for (const l of layers) {
-      if (l.plane?.std === 'front') { const q = { x0: 0, y0: page.height, x1: page.width, y1: page.height }; if (['x0', 'y0', 'x1', 'y1'].some(k => q[k] !== l.plane[k])) Object.assign(l.plane, q); continue; }
+      if (l.plane?.std === 'front') { const y = frontEdgeY(), q = { x0: 0, y0: y, x1: page.width, y1: y }; if (['x0', 'y0', 'x1', 'y1'].some(k => q[k] !== l.plane[k])) Object.assign(l.plane, q); continue; }
       if (!l.plane?.id) continue;
       let line = null;
       for (const m of layers) if (!m.plane) for (const o of m.objects || []) if (o?.planeId === l.plane.id && o.shape === 'line') line = o;
