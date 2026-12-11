@@ -27553,6 +27553,7 @@ body.sheet-3d .paper { transform-style: preserve-3d; transition: transform .08s 
 /* Ebenen-Funktion entfernt: kein Reiter, keine Auswahl „Aktive Ebene“, keine Ebenen-Verwaltung */
 #showLayerProperties, #layerProperties, #propertiesPanel .layer-picker:has(#layerList) { display: none !important; }
 #snapSettings #workPlaneCard { grid-column: 1 / -1; }
+#workPlaneCard .wp-del { color: #c0392b; border-color: #e3b3ad !important; }
 #workPlaneCard .wp-planes { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 8px; }
 #workPlaneCard { margin-top: 14px; padding-top: 12px; border-top: 1px solid #e3e7ee; }
 #workPlaneCard h3 { margin: 0 0 6px; }
@@ -28638,7 +28639,7 @@ const origo3d = (() => {
     '<div class="wp-planes" role="group" aria-label="Zeichenblatt wählen"></div><div class="wp-sides">' + Object.entries(SIDES).map(([k, [name]]) => '<button type="button" data-side="' + k + '" aria-pressed="false">' + name + '</button>').join('') + '</div>' +
     '<div class="wp-info" hidden><div class="wp-grid"><label>Seite<input class="wp-side" readonly></label><label>X (mm)<input class="wp-x" readonly></label><label>Y (mm)<input class="wp-y" readonly></label>' +
     '<label>Winkel (°)<input class="wp-a" readonly></label><label>Länge (mm)<input class="wp-l" readonly></label></div>' +
-    '<button type="button" class="wp-edit">Linie bearbeiten</button> <button type="button" class="wp-top">Zur Draufsicht</button></div>';
+    '<button type="button" class="wp-edit">Linie bearbeiten</button> <button type="button" class="wp-top">Zur Draufsicht</button> <button type="button" class="wp-del">Ebene löschen</button></div>';
   (document.getElementById('snapSettings') || document.body).append(wpCard);
   let pendingSide = null, knownLines = new WeakSet();
   const allLines = () => layers.filter(l => !l.plane).flatMap(l => (l.objects || []).filter(o => o?.shape === 'line'));
@@ -28653,6 +28654,22 @@ const origo3d = (() => {
     status.textContent = 'Ebene ' + SIDES[pendingSide][0] + ': jetzt in der Draufsicht eine Linie zeichnen.';
   };
   wpCard.querySelector('.wp-top').onclick = () => { toTop(); planeUi(); };
+  // Arbeitsebene löschen: mit ihrer Linie und allem, was auf ihr gezeichnet ist (vorher nachfragen)
+  wpCard.querySelector('.wp-del').onclick = () => {
+    const idx = activeLayer, L = layers[idx];
+    if (!L?.plane) return;
+    const n = (L.objects || []).length;
+    if (n && !window.confirm('„' + L.name + '“ mit ' + n + (n === 1 ? ' Bauteil' : ' Bauteilen') + ' darauf löschen?')) return;
+    if (typeof recordDocumentHistory === 'function') recordDocumentHistory();
+    const id = L.plane.id;
+    layers.splice(idx, 1);
+    if (id) for (const l of layers) if (!l.plane) l.objects = (l.objects || []).filter(o => o?.planeId !== id);
+    const base = layers.findIndex(l => !l.plane);
+    activeLayer = base < 0 ? 0 : base; selectOnlyObject(-1); renderDesignLayers();
+    if (typeof recordDocumentHistory === 'function') recordDocumentHistory();
+    planeUi();
+    status.textContent = '„' + L.name + '“ gelöscht.';
+  };
   wpCard.querySelector('.wp-edit').onclick = () => {
     const id = layers[activeLayer]?.plane?.id;
     for (let li = 0; li < layers.length; li++) { const i = (layers[li].objects || []).findIndex(o => o?.planeId === id); if (id && i >= 0 && !layers[li].plane) { activeLayer = li; selectOnlyObject(i); renderDesignLayers(); planeUi(); return; } }
