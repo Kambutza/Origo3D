@@ -4281,7 +4281,7 @@ function readDesignLayers(data) {
       throw new Error('Objekttyp');
     } catch (error) { throw objectLoadError(error, layer, item, objectIndex); } });
     const pl = layer.plane;
-    const plane = pl && ['x0', 'y0', 'x1', 'y1'].every(k => Number.isFinite(pl[k])) ? { x0: pl.x0, y0: pl.y0, x1: pl.x1, y1: pl.y1, ...(Number.isInteger(pl.id) && pl.id > 0 ? { id: pl.id } : {}), ...(['front', 'back', 'left', 'right'].includes(pl.side) ? { side: pl.side } : {}), ...(pl.std === 'front' ? { std: 'front' } : {}) } : undefined;
+    const plane = pl && ['x0', 'y0', 'x1', 'y1'].every(k => Number.isFinite(pl[k])) ? { x0: pl.x0, y0: pl.y0, x1: pl.x1, y1: pl.y1, ...(Number.isInteger(pl.id) && pl.id > 0 ? { id: pl.id } : {}), ...(['front', 'back', 'left', 'right'].includes(pl.side) ? { side: pl.side } : {}), ...(['front', 'back', 'left', 'right', 'bottom'].includes(pl.std) ? { std: pl.std } : {}) } : undefined;
     return { name: layer.name, visible: layer.visible, objects, isBase: layer.isBase === true, ...(plane ? { plane } : {}) };
   });
   const marked = loaded.filter(layer => layer.isBase);
@@ -23561,7 +23561,7 @@ const origo3d = (() => {
   const ringKey = r => r.map(q => q[0].toFixed(2) + ',' + q[1].toFixed(2)).join(';');
   const boxHit = (A, B) => [0, 1, 2].every(k => A[0][k] < B[1][k] - 1e-6 && B[0][k] < A[1][k] - 1e-6);
   function build({ fallbackHeight = 0, flatHeight = 0, skip = null } = {}) {
-    try { syncPlanes(); } catch {}
+    try { window.__o3dSyncPlanes?.(); } catch {}
     const W = page.width, H = page.height;
     const tris = [];
     const tri = (a, b, c, color) => tris.push({ a, b, c, color });
@@ -23621,9 +23621,9 @@ const origo3d = (() => {
     const bodies = [], erasers = [];
 
     // Arbeitsebenen: Blatt-x läuft entlang der Linie, Blatt-unten = Z 0, Hochziehen geht senkrecht von der Ebene weg
-    const planeXf = pl => { const sx = pl.x0, sy = H - pl.y0; let dx = pl.x1 - pl.x0, dy = -(pl.y1 - pl.y0); const l = Math.hypot(dx, dy) || 1; dx /= l; dy /= l;
+    const planeXf = pl => window.__o3dViewXf ? window.__o3dViewXf(pl) : (() => { const sx = pl.x0, sy = H - pl.y0; let dx = pl.x1 - pl.x0, dy = -(pl.y1 - pl.y0); const l = Math.hypot(dx, dy) || 1; dx /= l; dy /= l;
       const off = pl.std ? H / 2 : 0;
-      const f = q => [sx + q[0] * dx + q[2] * dy, sy + q[0] * dy - q[2] * dx, q[1] - off]; f.key = [pl.x0, pl.y0, pl.x1, pl.y1, off].join(','); return f; };
+      const f = q => [sx + q[0] * dx + q[2] * dy, sy + q[0] * dy - q[2] * dx, q[1] - off]; f.key = [pl.x0, pl.y0, pl.x1, pl.y1, off].join(','); return f; })();
     const xfTris = (from, xf) => { for (let k = from; k < tris.length; k++) { const t = tris[k]; t.a = xf(t.a); t.b = xf(t.b); t.c = xf(t.c); } };
     let pending = null;
     const flush = () => { if (pending) xfTris(pending.start, pending.xf); pending = null; };
@@ -24377,59 +24377,99 @@ const origo3d = (() => {
   planeShadow.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible';
   document.getElementById('pageGrid')?.after(planeShadow);
   let shadowKey = '';
-  // Vorderansicht (feste Arbeitsebene): vorderste Blattkante, Z 0 liegt in der Blattmitte
-  const frontIndex = () => layers.findIndex(l => l.plane?.std === 'front');
-  function openFront() {
-    let i = frontIndex();
+  // Sechs Standardansichten (feste Arbeitsebenen). Null liegt an der äußersten Kante der Bauteile;
+  // in den vier Seitenansichten liegt Z 0 in der Blattmitte (orange Linie), darunter ist minus.
+  const STD_VIEWS = [['bottom', 'Untersicht'], ['front', 'Vorderansicht'], ['back', 'Rückansicht'], ['left', 'Ansicht links'], ['right', 'Ansicht rechts']];
+  const STD_SIDE = { front: 'front', back: 'back', left: 'left', right: 'right' };
+  const stdIndex = std => layers.findIndex(l => l.plane?.std === std);
+  function openStd(std) {
+    let i = stdIndex(std);
     if (i < 0) {
       if (typeof recordDocumentHistory === 'function') recordDocumentHistory();
       const id = Math.max(0, ...layers.map(l => l.plane?.id || 0)) + 1;
-      layers.push({ name: 'Vorderansicht', visible: true, objects: [], plane: { x0: 0, y0: page.height, x1: page.width, y1: page.height, id, side: 'front', std: 'front' } });
+      const name = STD_VIEWS.find(v => v[0] === std)[1];
+      layers.push({ name, visible: true, objects: [], plane: { x0: 0, y0: 0, x1: page.width, y1: 0, id, ...(STD_SIDE[std] ? { side: STD_SIDE[std] } : {}), std } });
       i = layers.length - 1;
+      syncPlanes();
       if (typeof recordDocumentHistory === 'function') recordDocumentHistory();
     }
     activeLayer = i; selectOnlyObject(-1); renderDesignLayers(); planeUi();
   }
-  window.openFrontView = openFront;
-  // Vorderste Kante der Bauteile in der Draufsicht (ohne Bauteile: vordere Blattkante): dort liegt die Vorderansicht an
-  function frontEdgeY() {
-    let y = -Infinity;
-    for (const l of layers) if (!l.plane && l.visible) for (const o of l.objects || []) {
-      if (!o || o.type === 'text' || o.planeLine || subDepthOf(o) || !(o.extrude > 0 || o.solid3d === 'sphere')) continue;
-      const cx = o.x + o.width / 2, cy = o.y + o.height / 2, a = (o.rotation || 0) * Math.PI / 180;
-      y = Math.max(y, cy + Math.abs(o.width / 2 * Math.sin(a)) + Math.abs(o.height / 2 * Math.cos(a)));
-    }
-    return Number.isFinite(y) ? y : page.height;
+  window.openFrontView = () => openStd('front');
+  const solidObj = o => o && o.type !== 'text' && !o.planeLine && !subDepthOf(o) && (o.extrude > 0 || o.solid3d === 'sphere');
+  // Abbildung Ebene → Raum (gleich wie im 3D-Aufbau): q = [Blatt-x, H − Blatt-y, Höhe]
+  function viewXf(pl) {
+    const H = page.height;
+    if (pl.std === 'bottom') { const z0 = pl.zMin || 0; const f = q => [q[0], H - q[1], z0 - q[2]]; f.key = 'bottom,' + z0; return f; }
+    const sx = pl.x0, sy = H - pl.y0; let dx = pl.x1 - pl.x0, dy = -(pl.y1 - pl.y0); const l = Math.hypot(dx, dy) || 1; dx /= l; dy /= l;
+    const off = pl.std ? H / 2 : 0;
+    const f = q => [sx + q[0] * dx + q[2] * dy, sy + q[0] * dy - q[2] * dx, q[1] - off]; f.key = [pl.x0, pl.y0, pl.x1, pl.y1, off].join(','); return f;
   }
-  const planeBaseY = pl => pl.std ? page.height / 2 : page.height;
-  // In einer Seitenansicht: Bauteile der Draufsicht mit Höhe angedeutet zeigen (nur zur Ansicht)
-  function planeGhosts(pl, items) {
-    const len = Math.hypot(pl.x1 - pl.x0, pl.y1 - pl.y0) || 1, dx = (pl.x1 - pl.x0) / len, dy = (pl.y1 - pl.y0) / len, base = planeBaseY(pl);
-    for (const l of layers) if (!l.plane && l.visible) for (const o of l.objects || []) {
-      if (!o || o.type === 'text' || o.planeLine || subDepthOf(o) || !(o.extrude > 0 || o.solid3d === 'sphere')) continue;
-      const cx = o.x + o.width / 2, cy = o.y + o.height / 2, a = (o.rotation || 0) * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
-      const us = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) => { const px = i * o.width / 2, py = j * o.height / 2;
-        return (cx + px * c - py * s - pl.x0) * dx + (cy + px * s + py * c - pl.y0) * dy; });
-      const u0 = Math.min(...us), u1 = Math.max(...us), z0 = o.zBase || 0, z1 = z0 + (o.solid3d === 'sphere' ? Math.min(o.width, o.height) : o.extrude);
-      const col = (!o.outline && o.color) || o.fillColor || o.color || '#1f6fe0';
-      items.push('<rect x="' + u0.toFixed(2) + '" y="' + (base - z1).toFixed(2) + '" width="' + (u1 - u0).toFixed(2) + '" height="' + (z1 - z0).toFixed(2) + '" fill="' + col + '" fill-opacity=".3" stroke="#333" stroke-width=".35" stroke-dasharray="2 1.2"/>');
+  window.__o3dViewXf = viewXf;
+  // Raum-Eckpunkte eines Bauteils (Quader um die Form)
+  function worldCorners(o, l) {
+    const H = page.height, cx = o.x + o.width / 2, cy = o.y + o.height / 2, a = (o.rotation || 0) * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+    const zb = o.zBase > 0 ? o.zBase : 0, h = o.solid3d === 'sphere' ? Math.min(o.width, o.height) : o.extrude;
+    const xf = l.plane ? viewXf(l.plane) : null, out = [];
+    for (const [i, j] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+      const px = i * o.width / 2, py = j * o.height / 2, x = cx + px * c - py * s, y = cy + px * s + py * c;
+      for (const e of [zb, zb + h]) { const q = [x, H - y, e]; out.push(xf ? xf(q) : q); }
     }
-    items.push('<line x1="0" x2="' + page.width + '" y1="' + base + '" y2="' + base + '" stroke="#e8792f" stroke-width=".6" stroke-dasharray="3 1.5"/>');
+    return out;
   }
-  function drawPlaneShadow(show) {
+  // Raumpunkt → Blatt der Ansicht, dazu „Nähe“ zum Betrachter (größer = näher)
+  function viewProj(pl) {
+    const H = page.height;
+    if (!pl) return w => [w[0], H - w[1], w[2]];
+    if (pl.std === 'bottom') return w => [w[0], w[1], -w[2]];
+    const sx = pl.x0, sy = H - pl.y0; let dx = pl.x1 - pl.x0, dy = -(pl.y1 - pl.y0); const l = Math.hypot(dx, dy) || 1; dx /= l; dy /= l;
+    const off = pl.std ? H / 2 : 0;
+    return w => [(w[0] - sx) * dx + (w[1] - sy) * dy, H - (w[2] + off), (w[0] - sx) * dy - (w[1] - sy) * dx];
+  }
+  const hull = pts => {
+    pts = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const cr = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    const lo = [], up = [];
+    for (const p of pts) { while (lo.length > 1 && cr(lo.at(-2), lo.at(-1), p) <= 0) lo.pop(); lo.push(p); }
+    for (const p of pts.slice().reverse()) { while (up.length > 1 && cr(up.at(-2), up.at(-1), p) <= 0) up.pop(); up.push(p); }
+    return lo.slice(0, -1).concat(up.slice(0, -1));
+  };
+  // Äußerste Kanten der Bauteile (Draufsicht und Ebenen, ohne die Ansicht selbst) setzen die Standardansichten
+  function syncStdViews() {
+    const H = page.height, W = page.width;
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity, z0 = Infinity;
+    const vertical = layers.filter(l => l.plane?.std && l.plane.std !== 'bottom');
+    // erst die Draufsicht für die senkrechten Ansichten
+    for (const l of layers) if (!l.plane && l.visible) for (const o of l.objects || []) if (solidObj(o)) for (const w of worldCorners(o, l)) {
+      x0 = Math.min(x0, w[0]); x1 = Math.max(x1, w[0]); y0 = Math.min(y0, H - w[1]); y1 = Math.max(y1, H - w[1]);
+    }
+    if (!Number.isFinite(x0)) { x0 = 0; x1 = W; y0 = 0; y1 = H; }
+    const lines = { front: [0, y1, W, y1], back: [W, y0, 0, y0], left: [x0, 0, x0, H], right: [x1, H, x1, 0] };
+    for (const l of vertical) { const [a, b, c, d] = lines[l.plane.std]; const q = { x0: a, y0: b, x1: c, y1: d }; if (['x0', 'y0', 'x1', 'y1'].some(k => q[k] !== l.plane[k])) Object.assign(l.plane, q); }
+    const bottom = layers.find(l => l.plane?.std === 'bottom');
+    if (bottom) {
+      for (const l of layers) if (l !== bottom && l.visible) for (const o of l.objects || []) if (solidObj(o)) for (const w of worldCorners(o, l)) z0 = Math.min(z0, w[2]);
+      Object.assign(bottom.plane, { x0: 0, y0: 0, x1: W, y1: 0, zMin: Number.isFinite(z0) ? z0 : 0 });
+    }
+  }
+  // Angedeutete Bauteile der anderen Ansichten: je näher am Betrachter, desto heller; je weiter weg, desto dunkler
+  function ghostItems(L, items) {
+    const pl = L?.plane || null, proj = viewProj(pl), list = [];
+    for (const l of layers) if (l !== L && l.visible) for (const o of l.objects || []) if (solidObj(o)) {
+      const pts = worldCorners(o, l).map(proj);
+      list.push({ poly: hull(pts.map(p => [p[0], p[1]])), near: Math.max(...pts.map(p => p[2])) });
+    }
+    const lo = Math.min(...list.map(g => g.near)), hi = Math.max(...list.map(g => g.near));
+    list.sort((a, b) => a.near - b.near);
+    for (const g of list) {
+      const t = hi > lo ? (g.near - lo) / (hi - lo) : 0.5, light = Math.round(22 + t * 58);
+      items.push('<polygon points="' + g.poly.map(p => p[0].toFixed(2) + ',' + p[1].toFixed(2)).join(' ') + '" fill="hsl(215 30% ' + light + '%)" fill-opacity=".55" stroke="#333" stroke-width=".35" stroke-dasharray="2 1.2"/>');
+    }
+    if (pl && pl.std && pl.std !== 'bottom') items.push('<line x1="0" x2="' + page.width + '" y1="' + page.height / 2 + '" y2="' + page.height / 2 + '" stroke="#e8792f" stroke-width=".6" stroke-dasharray="3 1.5"/>');
+  }
+  function drawPlaneShadow() {
     const items = [];
-    const cur = layers[activeLayer]?.plane;
-    if (cur) planeGhosts(cur, items);
-    if (show) for (const l of layers) if (l.plane && l.visible) {
-      const pl = l.plane, len = Math.hypot(pl.x1 - pl.x0, pl.y1 - pl.y0) || 1, dx = (pl.x1 - pl.x0) / len, dy = (pl.y1 - pl.y0) / len, nx = -dy, ny = dx;
-      for (const o of l.objects || []) {
-        if (!o || o.type === 'text' || o.planeLine || subDepthOf(o) || !(o.extrude > 0 || o.solid3d === 'sphere')) continue;
-        const u0 = o.x, u1 = o.x + o.width, w0 = o.zBase || 0, w1 = w0 + (o.solid3d === 'sphere' ? Math.min(o.width, o.height) : o.extrude);
-        const P = (u, w) => (pl.x0 + u * dx + w * nx).toFixed(2) + ',' + (pl.y0 + u * dy + w * ny).toFixed(2);
-        const c = (!o.outline && o.color) || o.fillColor || o.color || '#1f6fe0';
-        items.push('<polygon points="' + [P(u0, w0), P(u1, w0), P(u1, w1), P(u0, w1)].join(' ') + '" fill="' + c + '" fill-opacity=".35" stroke="#333" stroke-width=".35" stroke-dasharray="2 1.2"/>');
-      }
-    }
+    ghostItems(layers[activeLayer], items);
     const key = page.width + 'x' + page.height + items.join('');
     if (key === shadowKey) return;
     shadowKey = key;
@@ -24453,7 +24493,7 @@ const origo3d = (() => {
     const viewKey = inPlane ? activeLayer + ':' + L.name : '';
     if (viewKey !== lastViewKey) {
       lastViewKey = viewKey;
-      if (inPlane) status.textContent = L.plane.std ? 'Vorderansicht: orange Linie = Z 0, darunter ist minus. Neue Bauteile liegen vorne direkt an den Bauteilen der Draufsicht an. Hell angedeutet: Bauteile der Draufsicht.' : L.name + ': unten am Blatt = Z 0, links = Anfang der Linie. Hochziehen geht senkrecht von der Ebene weg.';
+      if (inPlane) status.textContent = L.plane.std === 'bottom' ? 'Untersicht: Blick von unten, Null = unterste Kante der Bauteile. Angedeutet: Bauteile der anderen Ansichten, nah = hell, weit weg = dunkel.' : L.plane.std ? L.name + ': orange Linie = Z 0, darunter ist minus. Neue Bauteile liegen direkt an der äußersten Kante der Bauteile an. Angedeutet: nah = hell, weit weg = dunkel.' : L.name + ': unten am Blatt = Z 0, links = Anfang der Linie. Hochziehen geht senkrecht von der Ebene weg.';
     }
   }
   // Seite = Blickrichtung: man schaut von dieser Seite auf die Ebene; Hochziehen kommt auf den Betrachter zu
@@ -24488,9 +24528,11 @@ const origo3d = (() => {
     makePlaneFrom(o, null);
   }
   // Ebene folgt ihrer Linie: Linie verschieben, drehen oder Endpunkte ziehen bewegt die Ebene mit
+  window.__o3dSyncPlanes = () => syncPlanes();
   function syncPlanes() {
+    syncStdViews();
     for (const l of layers) {
-      if (l.plane?.std === 'front') { const y = frontEdgeY(), q = { x0: 0, y0: y, x1: page.width, y1: y }; if (['x0', 'y0', 'x1', 'y1'].some(k => q[k] !== l.plane[k])) Object.assign(l.plane, q); continue; }
+      if (l.plane?.std) continue;
       if (!l.plane?.id) continue;
       let line = null;
       for (const m of layers) if (!m.plane) for (const o of m.objects || []) if (o?.planeId === l.plane.id && o.shape === 'line') line = o;
@@ -24552,15 +24594,14 @@ const origo3d = (() => {
   let planesKey = '';
   function fillPlaneList() {
     const box = wpCard.querySelector('.wp-planes');
-    const fi = frontIndex();
-    const items = [[layers.findIndex(l => !l.plane), 'Draufsicht'], [fi < 0 ? 'front' : fi, 'Vorderansicht'], ...layers.map((l, i) => [i, l.plane && !l.plane.std ? l.name : null]).filter(x => x[1])];
+    const items = [[layers.findIndex(l => !l.plane), 'Draufsicht'], ...STD_VIEWS.map(([k, n]) => [stdIndex(k) < 0 ? k : stdIndex(k), n, k]), ...layers.map((l, i) => [i, l.plane && !l.plane.std ? l.name : null]).filter(x => x[1])];
     const key = items.map(x => x.join(':')).join('|') + '#' + activeLayer;
     if (key === planesKey) return;
     planesKey = key;
-    box.replaceChildren(...items.map(([i, name]) => {
+    box.replaceChildren(...items.map(([i, name, std]) => {
       const b = document.createElement('button'); b.type = 'button'; b.textContent = name;
       b.setAttribute('aria-pressed', String(i === activeLayer || (name === 'Draufsicht' && !layers[activeLayer]?.plane)));
-      b.onclick = () => { if (name === 'Vorderansicht') { openFront(); return; } activeLayer = Math.max(0, i); selectOnlyObject(-1); renderDesignLayers(); planeUi(); };
+      b.onclick = () => { if (std) { openStd(std); return; } activeLayer = Math.max(0, i); selectOnlyObject(-1); renderDesignLayers(); planeUi(); };
       return b;
     }));
   }
