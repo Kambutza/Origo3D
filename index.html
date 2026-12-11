@@ -27751,6 +27751,25 @@ const origo3d = (() => {
   const trisToPolys = list => list.map(t => { const pl = csgPlane(t.a, t.b, t.c); return pl ? csgPoly([t.a, t.b, t.c], t.color, pl) : null; }).filter(Boolean);
   const triBox = list => { const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
     for (const t of list) for (const v of [t.a, t.b, t.c]) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], v[k]); hi[k] = Math.max(hi[k], v[k]); } return [lo, hi]; };
+  // Ring für die 3D-Subtraktion ausdünnen (Douglas-Peucker): weniger Flächen = viel schneller
+  function simplifyRing(ring, tol = 0.08) {
+    if (ring.length <= 16) return ring;
+    const keep = new Uint8Array(ring.length); keep[0] = 1;
+    let far = 0, fd = -1; for (let i = 1; i < ring.length; i++) { const d = Math.hypot(ring[i][0] - ring[0][0], ring[i][1] - ring[0][1]); if (d > fd) { fd = d; far = i; } }
+    keep[far] = 1;
+    const stack = [[0, far], [far, ring.length]];
+    while (stack.length) {
+      const [a, b] = stack.pop(); const A = ring[a], B = ring[b % ring.length];
+      const dx = B[0] - A[0], dy = B[1] - A[1], L = Math.hypot(dx, dy) || 1e-12;
+      let mi = -1, md = tol;
+      for (let i = a + 1; i < b; i++) { const d = Math.abs((ring[i][0] - A[0]) * dy - (ring[i][1] - A[1]) * dx) / L; if (d > md) { md = d; mi = i; } }
+      if (mi >= 0) { keep[mi] = 1; stack.push([a, mi], [mi, b]); }
+    }
+    const out = ring.filter((_, i) => keep[i]);
+    return out.length >= 3 ? out : ring;
+  }
+  const csgCache = new Map();
+  const ringKey = r => r.map(q => q[0].toFixed(2) + ',' + q[1].toFixed(2)).join(';');
   const boxHit = (A, B) => [0, 1, 2].every(k => A[0][k] < B[1][k] - 1e-6 && B[0][k] < A[1][k] - 1e-6);
   function build({ fallbackHeight = 0, flatHeight = 0, skip = null } = {}) {
     const W = page.width, H = page.height;
@@ -27813,7 +27832,7 @@ const origo3d = (() => {
 
     // Arbeitsebenen: Blatt-x läuft entlang der Linie, Blatt-unten = Z 0, Hochziehen geht senkrecht von der Ebene weg
     const planeXf = pl => { const sx = pl.x0, sy = H - pl.y0; let dx = pl.x1 - pl.x0, dy = -(pl.y1 - pl.y0); const l = Math.hypot(dx, dy) || 1; dx /= l; dy /= l;
-      return q => [sx + q[0] * dx + q[2] * dy, sy + q[0] * dy - q[2] * dx, q[1]]; };
+      const f = q => [sx + q[0] * dx + q[2] * dy, sy + q[0] * dy - q[2] * dx, q[1]]; f.key = [pl.x0, pl.y0, pl.x1, pl.y1].join(','); return f; };
     const xfTris = (from, xf) => { for (let k = from; k < tris.length; k++) { const t = tris[k]; t.a = xf(t.a); t.b = xf(t.b); t.c = xf(t.c); } };
     let pending = null;
     const flush = () => { if (pending) xfTris(pending.start, pending.xf); pending = null; };
@@ -27944,10 +27963,11 @@ const origo3d = (() => {
           const from = tris.length;
           // Rot auf einer Arbeitsebene: Tasche geht von der Ebene aus in das Bauteil hinein (vom Betrachter weg)
           const fin = Number.isFinite(e.z0) && Number.isFinite(e.z1);
-          solid(e.ring, [], !fin ? -reach : e.xf ? -e.z1 : e.z0, !fin ? reach : e.xf ? -e.z0 : e.z1, [1, 1, 1]);
+          const z0 = !fin ? -reach : e.xf ? -e.z1 : e.z0, z1 = !fin ? reach : e.xf ? -e.z0 : e.z1, ring = simplifyRing(e.ring);
+          solid(ring, [], z0, z1, [1, 1, 1]);
           if (e.xf) xfTris(from, e.xf);
           const list = tris.splice(from);
-          cutters.push({ pk: e.pk, list, box: triBox(list) });
+          cutters.push({ pk: e.pk, list, box: triBox(list), key: ringKey(ring) + '|' + z0 + '|' + z1 + '|' + (e.xf ? JSON.stringify(layers.find(l => l.plane && e.pk >= 0 && layers.indexOf(l) === e.pk)?.plane || null) : '') });
         }
       }
       for (const b of bodies) {
@@ -27960,11 +27980,23 @@ const origo3d = (() => {
         const use = hits.filter(c => boxHit(box, c.box));
         if (!use.length) continue;
         try {
-          let polys = trisToPolys(mine);
-          for (const c of use) polys = csgSubtract(polys, trisToPolys(c.list).map(p => ({ ...p, color: b.color })));
-          const out = [];
-          for (const p of polys) for (let k = 1; k < p.vs.length - 1; k++) out.push({ a: p.vs[0], b: p.vs[k], c: p.vs[k + 1], color: p.color });
-          tris.splice(from, tris.length - from, ...out);
+          // gleiche Eingabe wie beim letzten Mal: Ergebnis aus dem Zwischenspeicher
+          const ring = simplifyRing(b.ring), holes = b.holes.map(h => ({ ring: simplifyRing(h.ring), depth: h.depth }));
+          const key = ringKey(ring) + '#' + holes.map(h => ringKey(h.ring) + ':' + h.depth).join('/') + '#' + b.z0 + ',' + b.z1 + '#' + b.color + '#' + (b.xf ? b.xf.key : '') + '#' + use.map(c => c.key).join('&');
+          let out = csgCache.get(key);
+          if (!out) {
+            tris.length = from;
+            solid(ring, holes, b.z0, b.z1, b.color);
+            if (b.xf) xfTris(from, b.xf);
+            let polys = trisToPolys(tris.slice(from));
+            for (const c of use) polys = csgSubtract(polys, trisToPolys(c.list).map(p => ({ ...p, color: b.color })));
+            out = [];
+            for (const p of polys) for (let k = 1; k < p.vs.length - 1; k++) out.push({ a: p.vs[0], b: p.vs[k], c: p.vs[k + 1], color: p.color });
+            if (csgCache.size > 200) csgCache.clear();
+            csgCache.set(key, out);
+          }
+          tris.length = from;
+          for (const t of out) tris.push({ a: t.a, b: t.b, c: t.c, color: t.color });
         } catch {}
       }
     } finally { holder.remove(); }
