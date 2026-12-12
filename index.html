@@ -23917,7 +23917,7 @@ const origo3d = (() => {
   dialog.id = 'view3dDialog';
   dialog.innerHTML = '<header><h2>3D</h2><button type="button" class="primary" data-act="close" title="Zurück zur Draufsicht und weiterzeichnen">✎ Zeichnen</button>' +
     '<button type="button" data-cam="iso">Schräg</button><button type="button" data-cam="front">Vorne</button><button type="button" data-cam="side">Seite</button><button type="button" data-cam="bottom" title="Von unten ansehen">Unten</button>' +
-    '<button type="button" data-act="measure" aria-pressed="false">Messen</button><button type="button" data-act="section" aria-pressed="false">Schnitt</button>' +
+    '<button type="button" data-act="look" title="Darstellung wechseln: Kanten, Flächen, Gittermodell">Kanten</button><button type="button" data-act="measure" aria-pressed="false">Messen</button><button type="button" data-act="section" aria-pressed="false">Schnitt</button>' +
     '</header>' +
     '<div class="section-bar" hidden><strong>Schnitt</strong><label><input type="radio" name="secAxis" value="x" checked> X</label><label><input type="radio" name="secAxis" value="y"> Y</label><label><input type="radio" name="secAxis" value="z"> Z</label>' +
     '<input type="range" class="sec-pos" min="0" max="100" value="50" aria-label="Lage des Schnitts"><span class="sec-val"></span></div>' +
@@ -23927,7 +23927,14 @@ const origo3d = (() => {
   const canvas = dialog.querySelector('#view3dCanvas');
   const cam = { yaw: -35, pitch: 40, dist: 450, tx: 0, ty: 0, tz: 0 };
   let gl, program, buffers, count = 0, center = [0, 0, 0], mesh = null, ctx2d = null;
-  const vs = 'attribute vec3 p;attribute vec3 n;attribute vec3 c;uniform mat4 m;varying vec3 vc;varying vec3 vp;void main(){vec3 l=normalize(vec3(0.4,-0.5,0.8));vec3 nn=normalize(n);float d=max(dot(nn,l),0.0)+0.5*max(-nn.z,0.0);vc=c*(0.45+0.6*d);vp=p;gl_Position=m*vec4(p,1.0);}';
+  // Licht: Hauptlicht schräg von oben, Kopflicht aus Blickrichtung und etwas Licht von unten.
+  // Dunkle Farben werden leicht angehoben, damit Flächen und Kanten klar unterscheidbar bleiben.
+  const vs = 'attribute vec3 p;attribute vec3 n;attribute vec3 c;uniform mat4 m;uniform vec3 eye;varying vec3 vc;varying vec3 vp;void main(){vec3 nn=normalize(n);vec3 k=normalize(vec3(0.45,-0.55,0.75));float d1=max(dot(nn,k),0.0);float d2=abs(dot(nn,normalize(eye-p)));float d3=0.25*max(-nn.z,0.0);vec3 b=c*0.82+vec3(0.12);vc=b*(0.28+0.5*d1+0.42*d2+d3);vp=p;gl_Position=m*vec4(p,1.0);}';
+  const evs = 'attribute vec3 p;attribute vec3 c;uniform mat4 m;varying vec3 vc;varying vec3 vp;void main(){vc=c;vp=p;gl_Position=m*vec4(p,1.0);}';
+  const efs = 'precision mediump float;varying vec3 vc;varying vec3 vp;uniform vec4 clip;void main(){if(dot(vec4(vp,1.0),clip)>0.0)discard;gl_FragColor=vec4(vc,1.0);}';
+  // Darstellung: 'edges' = schattiert mit Kanten, 'shaded' = nur Flächen, 'wire' = Gittermodell (nur Kanten, durchsichtig)
+  let look = ['edges', 'shaded', 'wire'].includes(localStorage.getItem('origo3d.look')) ? localStorage.getItem('origo3d.look') : 'edges';
+  let edgeProgram = null, edgeBuffers = null, edgeCount = 0, edgeData = null;
   const fs = 'precision mediump float;varying vec3 vc;varying vec3 vp;uniform vec4 clip;uniform float cutOn;void main(){if(dot(vec4(vp,1.0),clip)>0.0)discard;vec3 col=vc;if(cutOn>0.5&&!gl_FrontFacing)col=vec3(0.86,0.33,0.25);gl_FragColor=vec4(col,1.0);}';
   // Schnittansicht: Ebene (a,b,c,d) – alles mit a·x+b·y+c·z+d > 0 wird weggeschnitten
   const section = { on: false, axis: 'x', value: 0.5 };
@@ -23948,6 +23955,12 @@ const origo3d = (() => {
     gl.attachShader(program, shader(gl.FRAGMENT_SHADER, fs));
     gl.linkProgram(program);
     buffers = { p: gl.createBuffer(), n: gl.createBuffer(), c: gl.createBuffer() };
+    edgeProgram = gl.createProgram();
+    gl.attachShader(edgeProgram, shader(gl.VERTEX_SHADER, evs));
+    gl.attachShader(edgeProgram, shader(gl.FRAGMENT_SHADER, efs));
+    gl.linkProgram(edgeProgram);
+    edgeBuffers = { p: gl.createBuffer(), c: gl.createBuffer(), w: gl.createBuffer() };
+    if (edgeData) uploadEdges();
     return true;
   }
   function upload() {
@@ -23968,6 +23981,7 @@ const origo3d = (() => {
       gl.bindBuffer(gl.ARRAY_BUFFER, buffers[key]);
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
     }
+    edgeData = featureEdges(P, N, C); if (gl) uploadEdges();
     center = [page.width / 2, page.height / 2, 0];
     // Szenenbox (Blatt + Körper) für Nah- und Fernebene, damit nichts abgeschnitten wird
     const bb = [0, 0, -plate, page.width, page.height, 1];
@@ -23976,6 +23990,81 @@ const origo3d = (() => {
     }
     sceneBox = bb;
     if (!camReady) { cam.dist = Math.max(page.width, page.height) * 1.8; cam.tx = cam.ty = 0; camReady = true; }
+  }
+  // Körperkanten: Kanten, an denen zwei Flächen im Winkel zusammenstoßen, oder offene Ränder.
+  // Kanten innerhalb einer ebenen Fläche (Dreiecksteilung) werden nicht gezeigt.
+  function featureEdges(P, N, C) {
+    const key = (i) => Math.round(P[i] * 200) + ',' + Math.round(P[i + 1] * 200) + ',' + Math.round(P[i + 2] * 200);
+    const map = new Map(), n = P.length / 9;
+    if (n > 400000) return { P: new Float32Array(0), C: new Float32Array(0), W: new Float32Array(0) };
+    for (let t = 0; t < n; t++) {
+      const base = t * 9, nx = N[base], ny = N[base + 1], nz = N[base + 2], l = Math.hypot(nx, ny, nz);
+      if (!(l > 1e-12)) continue;
+      const nn = [nx / l, ny / l, nz / l];
+      for (let e = 0; e < 3; e++) {
+        const i = base + e * 3, j = base + ((e + 1) % 3) * 3, ka = key(i), kb = key(j);
+        if (ka === kb) continue;
+        const k = ka < kb ? ka + '|' + kb : kb + '|' + ka;
+        let rec = map.get(k);
+        if (!rec) { rec = { i, j, ns: [], c: i }; map.set(k, rec); }
+        rec.ns.push(nn);
+      }
+    }
+    // Ränder mit nur einer Fläche: liegt die Kante auf einer gleich ausgerichteten Nachbarfläche (T-Stoß der Teilung), weglassen
+    const planes = new Map();
+    for (let t = 0; t < n; t++) {
+      const base = t * 9, nx = N[base], ny = N[base + 1], nz = N[base + 2], l = Math.hypot(nx, ny, nz);
+      if (!(l > 1e-12)) continue;
+      const a = [nx / l, ny / l, nz / l], d = a[0] * P[base] + a[1] * P[base + 1] + a[2] * P[base + 2];
+      const pk = Math.round(a[0] * 100) + ',' + Math.round(a[1] * 100) + ',' + Math.round(a[2] * 100) + ',' + Math.round(d * 20);
+      let list = planes.get(pk); if (!list) planes.set(pk, list = []); list.push(base);
+    }
+    const inTri = (b, x, y, z) => {
+      const ax = P[b], ay = P[b + 1], az = P[b + 2];
+      const v0 = [P[b + 3] - ax, P[b + 4] - ay, P[b + 5] - az], v1 = [P[b + 6] - ax, P[b + 7] - ay, P[b + 8] - az], v2 = [x - ax, y - ay, z - az];
+      const d00 = v0[0] * v0[0] + v0[1] * v0[1] + v0[2] * v0[2], d01 = v0[0] * v1[0] + v0[1] * v1[1] + v0[2] * v1[2], d11 = v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2];
+      const d20 = v2[0] * v0[0] + v2[1] * v0[1] + v2[2] * v0[2], d21 = v2[0] * v1[0] + v2[1] * v1[1] + v2[2] * v1[2], den = d00 * d11 - d01 * d01;
+      if (Math.abs(den) < 1e-12) return false;
+      const v = (d11 * d20 - d01 * d21) / den, w = (d00 * d21 - d01 * d20) / den, eps = 1e-4;
+      return v >= -eps && w >= -eps && v + w <= 1 + eps;
+    };
+    const out = [], col = [], wcol = [];
+    for (const rec of map.values()) {
+      let show = false;
+      if (rec.ns.length === 1) {
+        show = true;
+        const a = rec.ns[0], mx = (P[rec.i] + P[rec.j]) / 2, my = (P[rec.i + 1] + P[rec.j + 1]) / 2, mz = (P[rec.i + 2] + P[rec.j + 2]) / 2;
+        const d = a[0] * mx + a[1] * my + a[2] * mz;
+        const pk = Math.round(a[0] * 100) + ',' + Math.round(a[1] * 100) + ',' + Math.round(a[2] * 100) + ',' + Math.round(d * 20);
+        const own = rec.i - (rec.i % 9);
+        const list = planes.get(pk) || [];
+        if (list.length < 4000) for (const b of list) {
+          if (b === own) continue;
+          // Mittelpunkt etwas nach beiden Seiten verschoben: liegt er in einer Nachbarfläche, ist die Kante innen
+          if (inTri(b, mx, my, mz)) { show = false; break; }
+        }
+      } else {
+        for (let x = 0; x < rec.ns.length && !show; x++) for (let y = x + 1; y < rec.ns.length; y++) {
+          const a = rec.ns[x], b = rec.ns[y];
+          if (a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < 0.94) { show = true; break; }
+        }
+      }
+      if (!show) continue;
+      out.push(P[rec.i], P[rec.i + 1], P[rec.i + 2], P[rec.j], P[rec.j + 1], P[rec.j + 2]);
+      const r = C[rec.c], g = C[rec.c + 1], bl = C[rec.c + 2], lum = 0.3 * r + 0.59 * g + 0.11 * bl;
+      const ec = lum < 0.35 ? [Math.min(1, r * 0.6 + 0.5), Math.min(1, g * 0.6 + 0.52), Math.min(1, bl * 0.6 + 0.58)] : [r * 0.3, g * 0.3, bl * 0.3];
+      col.push(...ec, ...ec);
+      const wc = lum < 0.35 ? [r, g, bl] : [r * 0.6, g * 0.6, bl * 0.6];
+      wcol.push(...wc, ...wc);
+    }
+    return { P: new Float32Array(out), C: new Float32Array(col), W: new Float32Array(wcol) };
+  }
+  function uploadEdges() {
+    if (!gl || !edgeBuffers || !edgeData) return;
+    edgeCount = edgeData.P.length / 3;
+    gl.bindBuffer(gl.ARRAY_BUFFER, edgeBuffers.p); gl.bufferData(gl.ARRAY_BUFFER, edgeData.P, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, edgeBuffers.c); gl.bufferData(gl.ARRAY_BUFFER, edgeData.C, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, edgeBuffers.w); gl.bufferData(gl.ARRAY_BUFFER, edgeData.W, gl.DYNAMIC_DRAW);
   }
   const mul = (a, b) => { const o = new Array(16).fill(0);
     for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) for (let k = 0; k < 4; k++) o[j * 4 + i] += a[k * 4 + i] * b[j * 4 + k]; return o; };
@@ -24018,14 +24107,36 @@ const origo3d = (() => {
     gl.uniformMatrix4fv(gl.getUniformLocation(program, 'm'), false, mvp);
     gl.uniform4fv(gl.getUniformLocation(program, 'clip'), new Float32Array(clipPlane()));
     gl.uniform1f(gl.getUniformLocation(program, 'cutOn'), section.on ? 1 : 0);
-    for (const key of ['p', 'n', 'c']) {
-      const loc = gl.getAttribLocation(program, key);
-      gl.bindBuffer(gl.ARRAY_BUFFER, buffers[key]);
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+    gl.uniform3fv(gl.getUniformLocation(program, 'eye'), new Float32Array(eye));
+    if (look !== 'wire') {
+      for (const key of ['p', 'n', 'c']) {
+        const loc = gl.getAttribLocation(program, key);
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffers[key]);
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+      }
+      // Flächen etwas nach hinten versetzen, damit die Kanten sauber darüber liegen
+      gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 1);
+      gl.drawArrays(gl.TRIANGLES, 0, count);
+      gl.disable(gl.POLYGON_OFFSET_FILL);
+      for (const key of ['p', 'n', 'c']) gl.disableVertexAttribArray(gl.getAttribLocation(program, key));
     }
-    gl.drawArrays(gl.TRIANGLES, 0, count);
-    for (const key of ['p', 'n', 'c']) gl.disableVertexAttribArray(gl.getAttribLocation(program, key));
+    if (look !== 'shaded' && edgeProgram && edgeCount) {
+      gl.useProgram(edgeProgram);
+      gl.uniformMatrix4fv(gl.getUniformLocation(edgeProgram, 'm'), false, mvp);
+      gl.uniform4fv(gl.getUniformLocation(edgeProgram, 'clip'), new Float32Array(clipPlane()));
+      for (const key of ['p', 'c']) {
+        const loc = gl.getAttribLocation(edgeProgram, key);
+        gl.bindBuffer(gl.ARRAY_BUFFER, edgeBuffers[key === 'c' && look === 'wire' ? 'w' : key]);
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+      }
+      if (look === 'wire') gl.disable(gl.DEPTH_TEST);
+      gl.drawArrays(gl.LINES, 0, edgeCount);
+      gl.enable(gl.DEPTH_TEST);
+      for (const key of ['p', 'c']) gl.disableVertexAttribArray(gl.getAttribLocation(edgeProgram, key));
+      gl.useProgram(program);
+    }
     // Das Zeichenblatt verschwindet in 3D: nur die Bauteile sind zu sehen
     drawOverlays();
   }
@@ -24209,11 +24320,17 @@ const origo3d = (() => {
     const c = target.dataset.cam, a = target.dataset.act;
     if (c) animateCam({ ...views[c], tx: 0, ty: 0 }, 450);
     if (a === 'close') closeView();
+    if (a === 'look') { look = { edges: 'shaded', shaded: 'wire', wire: 'edges' }[look]; localStorage.setItem('origo3d.look', look); syncLook(); draw(); }
     if (a === 'measure') { measure.on = !measure.on; measure.points = []; target.setAttribute('aria-pressed', String(measure.on)); measureLabel.hidden = true;
       canvas.style.cursor = measure.on ? 'crosshair' : 'grab'; draw(); }
     if (a === 'section') { section.on = !section.on; target.setAttribute('aria-pressed', String(section.on)); dialog.querySelector('.section-bar').hidden = !section.on; updateSection(); }
   });
 
+  function syncLook() {
+    const b = dialog.querySelector('[data-act=look]');
+    if (b) b.textContent = { edges: 'Kanten', shaded: 'Flächen', wire: 'Gitter' }[look];
+  }
+  syncLook();
   const pointers = new Map();
   let last = null, pinch = null;
   canvas.addEventListener('contextmenu', e => e.preventDefault());
