@@ -10142,7 +10142,7 @@ for (const [id, key] of Object.entries(objectFields)) {
     if (object.shape === 'line' && key === 'height') return;
     if ((key === 'width' || key === 'height') && object.lockSize === true) {
       renderLayerSettings();
-      status.textContent = 'Größe gesperrt – zum Ändern in den Eigenschaften unter „Weitere“ „Größe sperren“ abhaken.';
+      status.textContent = 'Größe gesperrt – zum Ändern das Schloss in der 3D-Leiste antippen oder unter „Weitere“ „Größe sperren“ abhaken.';
       return;
     }
     const balloon = object.shape === 'positionBalloon';
@@ -10181,7 +10181,7 @@ for (const [id, key] of Object.entries(objectFields)) {
     }
     if (coordinate && object.lockPosition === true) {
       updateObjectCoordinates(object);
-      status.textContent = 'Position gesperrt – zum Verschieben in den Eigenschaften unter „Weitere“ „Position sperren“ abhaken.';
+      status.textContent = 'Position gesperrt – zum Verschieben das Schloss in der 3D-Leiste antippen oder unter „Weitere“ „Position sperren“ abhaken.';
       return;
     }
     if (coordinate) next[key] = object[key] + value - objectCoordinates(object)[key];
@@ -10723,7 +10723,7 @@ for (const [id, measure] of [['groupWidth', 'width'], ['groupHeight', 'height']]
     const group = scalableGroup();
     if (!group.length) return;
     if (group.some(object => object.lockSize === true)) {
-      status.textContent = 'Größe gesperrt – zum Ändern in den Eigenschaften unter „Weitere“ „Größe sperren“ abhaken.';
+      status.textContent = 'Größe gesperrt – zum Ändern das Schloss in der 3D-Leiste antippen oder unter „Weitere“ „Größe sperren“ abhaken.';
       return updateGroupDimensions();
     }
     const bounds = resizeGroupBounds(group);
@@ -10782,7 +10782,7 @@ function layoutSelectionSnapshot(primary) {
 
 function moveLayoutGroup(snapshot, dx, dy) {
   if (snapshot.some(({ object }) => object.lockPosition === true)) {
-    status.textContent = 'Position gesperrt – zum Verschieben in den Eigenschaften unter „Weitere“ „Position sperren“ abhaken.';
+    status.textContent = 'Position gesperrt – zum Verschieben das Schloss in der 3D-Leiste antippen oder unter „Weitere“ „Position sperren“ abhaken.';
     return;
   }
   const bounds = shapeGroupBounds(snapshot);
@@ -24746,6 +24746,23 @@ const origo3d = (() => {
     mk('Körper', 'In 3D-Körper umwandeln: gewählte Linien und Bögen einer geschlossenen Form werden ein Körper', tb('<path d="M4 9 12 5l8 4-8 4z"/><path d="M4 9v6l8 4 8-4V9M12 13v6" stroke="#1f6fe0"/>'), toSolid),
     mk('Linien', 'In Linien umwandeln: gewählter Körper wird wieder zu Linien und Kreisbögen', tb('<path d="M4 18 10 6M10 6h8M18 6v7"/><path d="M18 13a5 5 0 0 1-5 5H7" stroke="#1f6fe0"/>'), toLines),
     sep());
+  // Schloss: sperrt Position und Größe der gewählten Bauteile, nur die Höhe lässt sich noch ändern
+  const lockSvg = on => tb('<rect x="5" y="11" width="14" height="10" rx="2"/>' + (on ? '<path d="M8 11V7a4 4 0 0 1 8 0v4" stroke="#e8792f"/>' : '<path d="M8 11V7a4 4 0 0 1 7.6-1.7"/>'));
+  const lock3d = mk('Sperren', 'Schloss: Position und Größe der gewählten Bauteile sperren, nur die Höhe bleibt änderbar', lockSvg(false), () => {
+    const objects = selection();
+    if (!objects.length) { status.textContent = 'Schloss: erst ein Bauteil anklicken.'; return; }
+    const on = !objects.every(o => o.lockPosition === true && o.lockSize === true);
+    if (typeof recordDocumentHistory === 'function') recordDocumentHistory();
+    for (const o of objects) { if (on) { o.lockPosition = true; o.lockSize = true; } else { delete o.lockPosition; delete o.lockSize; } }
+    if (typeof recordDocumentHistory === 'function') recordDocumentHistory();
+    if (typeof renderLayerSettings === 'function') renderLayerSettings();
+    if (typeof highlightObject === 'function') highlightObject();
+    refresh(); fillXYZ();
+    status.textContent = on ? (objects.length > 1 ? objects.length + ' Bauteile' : 'Bauteil') + ' gesperrt: Position und Größe stehen fest, nur die Höhe lässt sich ändern.' :
+      'Schloss offen: Position und Größe lassen sich wieder ändern.';
+  });
+  lock3d.dataset.lock3d = '';
+  rail.append(lock3d, sep());
   // 3D-Farbeimer in der Leiste
   { const bucket = document.createElement('span');
     bucket.className = 'level-bucket';
@@ -25104,6 +25121,10 @@ const origo3d = (() => {
   const selection = () => (typeof arrangeSelection === 'function' ? arrangeSelection() : []).filter(object => object.type !== 'text');
   function refresh() {
     const objects = selection();
+    { const lb = document.querySelector('[data-lock3d]');
+      if (lb) { const on = objects.length > 0 && objects.every(o => o.lockPosition === true && o.lockSize === true);
+        if (lb.getAttribute('aria-pressed') !== String(on)) { lb.setAttribute('aria-pressed', String(on)); lb.innerHTML = lockSvg(on) + '<span class="snap-cap">' + (on ? 'Gesperrt' : 'Sperren') + '</span>'; }
+        lb.disabled = !objects.length; } }
     const heights = [...new Set(objects.map(object => object.extrude || 0))];
     for (const b of heightButtons) {
       b.disabled = !objects.length;
@@ -25192,6 +25213,11 @@ const origo3d = (() => {
     const stacked = levelOf(o) >= 0 && !o.freeform;
     if (document.activeElement !== zInput) zInput.value = String(Math.round((o.zBase || 0) * 100) / 100);
     zInput.readOnly = stacked;
+    // 3D-Schloss: Lage und Größe gesperrt, nur die Höhe bleibt frei
+    const locked3d = o.lockPosition === true && o.lockSize === true;
+    zInput.disabled = o.lockPosition === true;
+    document.getElementById('objectRotation').disabled = locked3d;
+    document.querySelectorAll('#objectWallRow [data-wall], #objectWall').forEach(el => { el.disabled = locked3d; });
     zInput.title = stacked ? 'Z ergibt sich aus der 3D-Farbe: das Bauteil liegt auf den dunkleren darunter' : 'Z: Abstand des Körpers über Z 0';
     const sphere = o.solid3d === 'sphere', sub = subDepthOf(o);
     document.getElementById('objectDepthLabel').textContent = 'Höhe (mm)';
