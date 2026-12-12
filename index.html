@@ -1781,8 +1781,8 @@ body.phone.phone-pager-on .workspace > aside#propertiesPanel { padding-bottom: 3
         Seite &amp; Raster
       </button>
       <button id="showLayerProperties" type="button" aria-pressed="false" aria-controls="layerProperties">
-        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m2 7 8-4 8 4-8 4zm0 4 8 4 8-4M2 15l8 4 8-4"/></svg>
-        Ebenen
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m10 2 7 4v8l-7 4-7-4V6zM3 6l7 4 7-4M10 10v8"/></svg>
+        Objekteigenschaften
       </button>
     </nav>
     <h2 id="propertiesHeading">Eigenschaften</h2>
@@ -1808,6 +1808,7 @@ body.phone.phone-pager-on .workspace > aside#propertiesPanel { padding-bottom: 3
       </button>
     </div>
     </div>
+    <p id="noObjectHint" hidden>Kein Objekt gewählt. Tippe ein Objekt auf dem Blatt an, dann stehen hier seine Eigenschaften (Position &amp; Größe, Voll oder Wand, Linie, Füllung).</p>
     <section id="pageProperties" hidden><h3>Seite &amp; Raster</h3>
       <label>Seitenformat<select id="pageOrientation">
         <option value="portrait">Blatt · 250 × 250 mm</option>
@@ -6435,8 +6436,12 @@ function updatePropertiesContext(object) {
   get('standardObjectSettings').hidden = context !== 'origin';
   get('showPageProperties').setAttribute('aria-pressed', String(context === 'page'));
   get('showOriginProperties').setAttribute('aria-pressed', String(context === 'origin'));
-  get('showLayerProperties').setAttribute('aria-pressed', String(context === 'layers'));
-  get('selectedProperties').hidden = !object || !['text', 'image', 'object'].includes(context);
+  // Zwei Bereiche: „Seite & Raster“ (mit Arbeitsebenen) und „Objekteigenschaften“
+  const objTab = context !== 'page' && context !== 'origin';
+  get('showLayerProperties').setAttribute('aria-pressed', String(objTab));
+  get('layerTools').hidden = gridSelected || !objTab;
+  get('noObjectHint').hidden = !(objTab && !object);
+  get('selectedProperties').hidden = !object || !['text', 'image', 'object', 'layers'].includes(context);
   get('selectedPropertiesTitle').textContent = context === 'image' ? 'Bild' :
     context === 'text' ? (object?.markup?.startsWith('<table>') ? 'Tabelle' : 'Textfeld') : 'Objekt';
 }
@@ -23349,7 +23354,10 @@ body.sheet-3d .paper { transform-style: preserve-3d; transition: transform .08s 
 #planeBanner { position: fixed; transform: translateX(-50%); z-index: 900; display: flex; align-items: center; gap: 10px; max-width: 92vw; padding: 7px 12px; border-radius: 10px; background: #fff4ea; border: 1px solid #e8792f; box-shadow: 0 4px 14px rgba(0,0,0,.12); font-size: .8rem; color: #5a3a1f; }
 #planeBanner[hidden] { display: none; }
 /* Ebenen-Funktion entfernt: kein Reiter, keine Auswahl „Aktive Ebene“, keine Ebenen-Verwaltung */
-#showLayerProperties, #layerProperties, #propertiesPanel .layer-picker:has(#layerList) { display: none !important; }
+#layerProperties, #propertiesPanel .layer-picker:has(#layerList) { display: none !important; }
+#noObjectHint { margin: 10px 2px; color: #5b6573; font-size: 13px; }
+#propertiesPanel .property-shortcuts { grid-template-columns: 1fr 1fr; }
+#propertiesPanel .property-shortcuts button { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-inline: 4px; gap: 4px; font-size: .74rem; }
 #snapSettings #workPlaneCard { grid-column: 1 / -1; }
 #workPlaneCard .wp-del { color: #c0392b; border-color: #e3b3ad !important; }
 #workPlaneCard .wp-planes { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 8px; }
