@@ -20514,7 +20514,9 @@ get('pageTextFrame').onchange = event => {
     const text = fromCenter(shape) ? 'Kreis R ' + format(object.width / 2) + ' mm (Ø ' + format(object.width) + ' mm) eingefügt' +
       (limited ? ', am Blattrand begrenzt.' : '.') :
       nameOf(shape) + ' ' + format(object.width) + ' × ' + format(object.height) + ' mm eingefügt.';
-    status.textContent = text + ' Nächste Form aufziehen – der Mauszeiger beendet das Werkzeug' + (touchUi() ? '.' : ' (oder Esc).');
+    // Nach dem Zeichnen endet das Werkzeug: die neue Form ist ausgewählt, Größe und Position lassen sich gleich festlegen oder verschieben
+    disarm();
+    status.textContent = text + ' Größe und Position rechts festlegen oder die Form verschieben.';
   };
   paper.addEventListener('pointerup', finish, true);
   paper.addEventListener('pointercancel', finish, true);
