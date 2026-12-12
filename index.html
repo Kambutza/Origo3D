@@ -23514,7 +23514,9 @@ const origo3d = (() => {
     if (!(l > 1e-12)) return null; const nn = [n[0] / l, n[1] / l, n[2] / l]; return { n: nn, w: nn[0] * a[0] + nn[1] * a[1] + nn[2] * a[2] }; };
   const csgPoly = (vs, color, plane) => ({ vs, color, plane: plane || csgPlane(vs[0], vs[1], vs[2]) });
   const csgFlip = p => ({ vs: p.vs.slice().reverse(), color: p.color, plane: { n: p.plane.n.map(x => -x), w: -p.plane.w } });
+  let csgBudget = Infinity;
   function csgSplit(pl, poly, cf, cb, f, b) {
+    if (--csgBudget < 0) throw new Error('csg-budget');
     let type = 0; const types = [];
     for (const v of poly.vs) { const t = pl.n[0] * v[0] + pl.n[1] * v[1] + pl.n[2] * v[2] - pl.w; const k = t < -CSG_EPS ? 2 : t > CSG_EPS ? 1 : 0; type |= k; types.push(k); }
     if (type === 0) (pl.n[0] * poly.plane.n[0] + pl.n[1] * poly.plane.n[1] + pl.n[2] * poly.plane.n[2] > 0 ? cf : cb).push(poly);
@@ -23550,6 +23552,8 @@ const origo3d = (() => {
       if (b.length) { if (!this.back) this.back = new CsgNode(); this.back.build(b); } }
   }
   function csgSubtract(A, B) {
+    // Schutz gegen Hängen (vor allem auf dem iPad): zu aufwendige Schnitte brechen ab, der Körper bleibt dann ungeschnitten
+    csgBudget = 600000;
     const a = new CsgNode(A), b = new CsgNode(B);
     a.invert(); a.clipTo(b); b.clipTo(a); b.invert(); b.clipTo(a); b.invert(); a.build(b.all()); a.invert();
     return a.all();
@@ -23924,7 +23928,10 @@ const origo3d = (() => {
     for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) for (let k = 0; k < 4; k++) o[j * 4 + i] += a[k * 4 + i] * b[j * 4 + k]; return o; };
   function draw() {
     if (!gl && !ctx2d) return;
-    const w = canvas.clientWidth * devicePixelRatio, h = canvas.clientHeight * devicePixelRatio;
+    // Bildpunkte begrenzen (iPad: weniger Grafikspeicher, kein Hängenbleiben)
+    let dpr = Math.min(2, devicePixelRatio || 1); const area = canvas.clientWidth * canvas.clientHeight * dpr * dpr;
+    if (area > 4e6) dpr *= Math.sqrt(4e6 / area);
+    const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     const yaw0 = cam.yaw * Math.PI / 180, pitch0 = cam.pitch * Math.PI / 180;
     if (!gl) return draw2d(w, h, yaw0, pitch0);
@@ -24062,8 +24069,9 @@ const origo3d = (() => {
   const surfaceEl = () => layerStage.closest('.surface') || document.querySelector('.surface');
   function placeOverlay() {
     const el = surfaceEl(); if (!el) return;
-    const r = el.getBoundingClientRect();
-    Object.assign(dialog.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: Math.max(200, Math.min(r.bottom, innerHeight) - r.top) + 'px' });
+    const r = el.getBoundingClientRect(), vh = window.visualViewport?.height || innerHeight;
+    const top = Math.max(0, r.top), left = Math.max(0, r.left);
+    Object.assign(dialog.style, { left: left + 'px', top: top + 'px', width: Math.min(r.right, innerWidth) - left + 'px', height: Math.max(200, Math.min(r.bottom, vh) - top) + 'px' });
   }
   // Kamera „von oben“, die genau so groß und an derselben Stelle steht wie das Blatt beim Zeichnen
   function topCam() {
@@ -24090,12 +24098,10 @@ const origo3d = (() => {
   function openView() {
     placeOverlay();
     if (!dialog.open) dialog.show();
-    if (!ensureRenderer()) return;
+    if (!ensureRenderer()) { failView('3D-Anzeige ist auf diesem Gerät gerade nicht verfügbar.'); return; }
     camReady = true;
     Object.assign(cam, topCam());
-    upload();
-    updateSheetTexture();
-    draw();
+    try { upload(); updateSheetTexture(); draw(); } catch (error) { failView('3D-Ansicht konnte nicht aufgebaut werden. Zurück zum Zeichnen.'); return; }
     animateCam({ ...views.iso, dist: Math.max(page.width, page.height) * 2.5, tx: 0, ty: 0 }, 900);
     button3d?.setAttribute('aria-pressed', 'true');
   }
@@ -24104,13 +24110,30 @@ const origo3d = (() => {
     animateCam(topCam(), 500, () => dialog.close());
   }
   function toggleView() { dialog.open ? closeView() : openView(); }
+  // Fehler oder verlorene Grafik: nie hängen bleiben, sondern zurück zum Zeichenblatt
+  function failView(text) {
+    cancelAnimationFrame(anim);
+    button3d?.setAttribute('aria-pressed', 'false');
+    if (dialog.open) dialog.close();
+    status.textContent = text;
+  }
+  let glLost = false, lostTimer = 0;
+  canvas.addEventListener('webglcontextlost', event => {
+    event.preventDefault(); glLost = true;
+    clearTimeout(lostTimer);
+    lostTimer = setTimeout(() => { if (glLost) { gl = null; failView('Die 3D-Grafik wurde vom Gerät beendet. Zurück zum Zeichnen; der 3D-Knopf öffnet sie neu.'); } }, 2000);
+  });
+  canvas.addEventListener('webglcontextrestored', () => {
+    glLost = false; clearTimeout(lostTimer); gl = null;
+    if (dialog.open && ensureRenderer()) { try { upload(); updateSheetTexture(); draw(); } catch { failView('3D-Ansicht konnte nicht neu aufgebaut werden.'); } }
+  });
   window.addEventListener('resize', () => dialog.open && placeOverlay());
   let button3d = null;
   let liveTimer = 0;
   function scheduleLive() {
     if (!dialog.open || mode !== 'view') return;
     clearTimeout(liveTimer);
-    liveTimer = setTimeout(() => { if (dialog.open && mode === 'view' && ensureRenderer()) { upload(); updateSheetTexture(); draw(); } }, 350);
+    liveTimer = setTimeout(() => { if (dialog.open && mode === 'view' && ensureRenderer() && !glLost) { try { upload(); updateSheetTexture(); draw(); } catch { failView('3D-Ansicht konnte nicht aktualisiert werden. Zurück zum Zeichnen.'); } } }, 350);
   }
   new MutationObserver(scheduleLive).observe(layerStage, { subtree: true, childList: true, attributes: true, characterData: true });
   for (const type of ['pointerup', 'keyup']) document.addEventListener(type, event => { if (!dialog.contains(event.target)) scheduleLive(); }, true);
