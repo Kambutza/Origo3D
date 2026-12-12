@@ -24288,6 +24288,200 @@ const origo3d = (() => {
     refresh();
   });
   rail.append(all, allFlat, sep());
+  // ---- Linien ↔ 3D-Körper ----
+  // Kontur eines Objekts auf dem Blatt abtasten (Blatt-mm); je Teilpfad eine Punktliste
+  function sampleOutline(object) {
+    const li = layers.indexOf(layers[activeLayer]), oi = layers[activeLayer].objects.indexOf(object);
+    const el = layerStage.querySelector('.layout-object[data-layer="' + li + '"][data-object="' + oi + '"]');
+    const grid = document.getElementById('pageGrid')?.getBoundingClientRect();
+    if (!el || !grid || !(grid.width > 0)) return [];
+    const s = grid.width / page.width, out = [], seen = new Set();
+    for (const g of el.querySelectorAll('path, rect, circle, ellipse, line, polyline, polygon')) {
+      if (g.closest('defs, pattern, clipPath, mask, text, marker')) continue;
+      const st = getComputedStyle(g);
+      if (st.display === 'none' || st.visibility === 'hidden' || (st.fill === 'none' && st.stroke === 'none')) continue;
+      const parts = g.tagName === 'path' ? (g.getAttribute('d') || '').split(/(?=M)/).filter(d => /^M/.test(d.trim())).map(d => {
+        const p = document.createElementNS(ns, 'path'); p.setAttribute('d', d);
+        if (g.hasAttribute('transform')) p.setAttribute('transform', g.getAttribute('transform'));
+        g.after(p); return p; }) : [g];
+      for (const part of parts) {
+        try {
+          const len = part.getTotalLength(), m = part.getScreenCTM();
+          if (len > 0 && m) {
+            const mm = len * Math.hypot(m.a, m.b) / s, n = Math.min(4000, Math.max(8, Math.ceil(mm / 0.2))), pts = [];
+            for (let i = 0; i <= n; i++) { const q = part.getPointAtLength(len * i / n).matrixTransform(m); pts.push({ x: (q.x - grid.left) / s, y: (q.y - grid.top) / s }); }
+            const key = pts.filter((_, i) => i % Math.ceil(n / 8) === 0).map(p => p.x.toFixed(1) + ',' + p.y.toFixed(1)).join(';');
+            if (!seen.has(key)) { seen.add(key); out.push(pts); }
+          }
+        } catch {}
+        if (part !== g) part.remove();
+      }
+    }
+    return out;
+  }
+  const near = (a, b, t = 0.6) => Math.hypot(a.x - b.x, a.y - b.y) <= t;
+  const openPoints = o => o.shape === 'line' ? (({ start, end }) => [start, end])(lineGeometry(o)) : o.shape === 'chordArc' ? chordArcSamples(o) : (sampleOutline(o)[0] || []);
+  const isOpen = o => { if (o.shape === 'line' || o.shape === 'chordArc') return true; const p = sampleOutline(o)[0]; return !!p && p.length > 1 && !near(p[0], p.at(-1), 0.05); };
+  // Linienstücke zu einer geschlossenen Kette verbinden
+  function chainLoops(polys) {
+    const rest = polys.slice(), loops = [];
+    while (rest.length) {
+      const loop = rest.shift().slice();
+      while (!(loop.length > 2 && near(loop[0], loop.at(-1)))) {
+        const end = loop.at(-1), i = rest.findIndex(p => near(p[0], end) || near(p.at(-1), end));
+        if (i < 0) return null;
+        const p = rest.splice(i, 1)[0];
+        loop.push(...(near(p[0], end) ? p : p.slice().reverse()).slice(1));
+      }
+      loops.push(loop.slice(0, -1));
+    }
+    return loops;
+  }
+  // Kontur in Geraden und Kreisbögen zerlegen
+  const TOL = 0.06;
+  const segDist = (p, a, b) => { const dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy; const t = l2 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2)) : 0; return Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy); };
+  function circle3(a, b, c) {
+    const d = 2 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
+    if (Math.abs(d) < 1e-9) return null;
+    const a2 = a.x * a.x + a.y * a.y, b2 = b.x * b.x + b.y * b.y, c2 = c.x * c.x + c.y * c.y;
+    const x = (a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d, y = (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d;
+    return { x, y, r: Math.hypot(a.x - x, a.y - y) };
+  }
+  function fitRun(run, out) {
+    const a = run[0], b = run.at(-1);
+    if (run.length < 2) return;
+    if (near(a, b, 1e-6) && run.length > 4) { const m = run.length >> 1; fitRun(run.slice(0, m + 1), out); fitRun(run.slice(m), out); return; }
+    if (run.every(p => segDist(p, a, b) <= TOL)) { if (!near(a, b, 0.01)) out.push({ kind: 'line', a, b }); return; }
+    const mid = run[run.length >> 1], c = circle3(a, mid, b);
+    if (c && c.r < 5000 && run.every(p => Math.abs(Math.hypot(p.x - c.x, p.y - c.y) - c.r) <= TOL)) {
+      out.push({ kind: 'arc', a, b, s: mid, c }); return;
+    }
+    let k = 1, best = -1;
+    for (let i = 1; i < run.length - 1; i++) { const d = segDist(run[i], a, b); if (d > best) { best = d; k = i; } }
+    if (run.length <= 3) { for (let i = 1; i < run.length; i++) out.push({ kind: 'line', a: run[i - 1], b: run[i] }); return; }
+    fitRun(run.slice(0, k + 1), out); fitRun(run.slice(k), out);
+  }
+  // Nachbarstücke zusammenfassen: gerade Linien in einer Flucht, Bögen auf demselben Kreis (höchstens halber Kreis)
+  const turn = p => Math.sign((p.s.x - p.a.x) * (p.b.y - p.s.y) - (p.s.y - p.a.y) * (p.b.x - p.s.x));
+  // Ecken zwischen zwei Geraden genau auf den Schnittpunkt legen
+  function fixCorners(list, closed) {
+    const n = list.length;
+    for (let i = 0; i < n; i++) {
+      const p = list[i], q = list[(i + 1) % n];
+      if (!closed && i === n - 1) break;
+      if (p.kind !== 'line' || q.kind !== 'line') continue;
+      const d1 = { x: p.b.x - p.a.x, y: p.b.y - p.a.y }, d2 = { x: q.b.x - q.a.x, y: q.b.y - q.a.y }, den = d1.x * d2.y - d1.y * d2.x;
+      if (Math.abs(den) < 1e-9) continue;
+      const t = ((q.a.x - p.a.x) * d2.y - (q.a.y - p.a.y) * d2.x) / den, x = { x: p.a.x + t * d1.x, y: p.a.y + t * d1.y };
+      if (Math.hypot(x.x - p.b.x, x.y - p.b.y) < 2) { p.b = x; q.a = x; }
+    }
+    return list;
+  }
+  function mergePieces(list) {
+    const res = [];
+    for (const p of list) {
+      const q = res.at(-1);
+      if (q && q.kind === 'line' && p.kind === 'line' && segDist(q.b, q.a, p.b) <= TOL) { q.b = p.b; continue; }
+      if (q && q.kind === 'arc' && p.kind === 'arc' && Math.hypot(q.c.x - p.c.x, q.c.y - p.c.y) <= Math.max(0.3, q.c.r * 0.02) && Math.abs(q.c.r - p.c.r) <= Math.max(0.3, q.c.r * 0.02) &&
+        turn(q) === turn(p) && !near(q.a, p.b, 0.5)) { q.s = q.b; q.b = p.b; continue; }
+      res.push({ ...p });
+    }
+    return res;
+  }
+  function pieceObject(p, color) {
+    if (p.kind === 'line') {
+      const len = Math.hypot(p.b.x - p.a.x, p.b.y - p.a.y);
+      return { ...shapePreset('line'), width: len, height: 4, x: (p.a.x + p.b.x - len) / 2, y: (p.a.y + p.b.y) / 2 - 2, color,
+        rotation: normalizeRotation(Math.atan2(p.b.y - p.a.y, p.b.x - p.a.x) * 180 / Math.PI), flat2d: true };
+    }
+    // Scheitel genau auf dem Kreis in der Mitte des Bogens
+    const half = Math.hypot(p.b.x - p.a.x, p.b.y - p.a.y) / 2, r = Math.max(p.c.r, half), side = Math.sign(chordArcRise(p.a, p.b, p.s) || 1);
+    const major = Math.sign(chordArcRise(p.a, p.b, p.c)) === side && Math.abs(chordArcRise(p.a, p.b, p.c)) > 1e-6, d = Math.sqrt(Math.max(0, r * r - half * half));
+    const rise = side * (major ? r + d : r - d);
+    return setChordArc({ ...shapePreset('chordArc'), color, flat2d: true }, p.a, p.b, rise);
+  }
+  const lineLike = o => o && o.type === 'shape' && (o.shape === 'line' || o.shape === 'chordArc' || isOpen(o));
+  function toSolid() {
+    const L = layers[activeLayer], objs = selection();
+    if (!objs.length) { status.textContent = 'In 3D-Körper: erst die Linien und Bögen einer geschlossenen Form wählen.'; return; }
+    const lines = objs.filter(lineLike);
+    if (!lines.length) {
+      // bereits geschlossene Formen: einfach wieder zum Körper machen
+      if (typeof recordDocumentHistory === 'function') recordDocumentHistory();
+      for (const o of objs) { delete o.flat2d; if (!(o.extrude > 0)) o.extrude = 10; }
+      if (typeof recordDocumentHistory === 'function') recordDocumentHistory();
+      renderDesignLayers(); ensure3d(); scheduleLive(); status.textContent = objs.length + (objs.length === 1 ? ' Form ist' : ' Formen sind') + ' jetzt 3D-Körper.'; return;
+    }
+    const polys = lines.map(openPoints).filter(p => p.length > 1);
+    const loops = polys.length === lines.length ? chainLoops(polys) : null;
+    if (!loops || !loops.length || loops.some(l => l.length < 3)) { status.textContent = 'In 3D-Körper: die gewählten Linien und Bögen bilden keine geschlossene Form. Enden müssen sich berühren.'; return; }
+    if (typeof recordDocumentHistory === 'function') recordDocumentHistory();
+    const set = new Set(lines);
+    L.objects = L.objects.filter(o => !set.has(o));
+    for (const loop of loops) {
+      // überflüssige Punkte auf Geraden weglassen
+      const pts = loop.filter((p, i) => { const a = loop[(i - 1 + loop.length) % loop.length], b = loop[(i + 1) % loop.length]; return segDist(p, a, b) > 0.005; });
+      const xs = pts.map(p => p.x), ys = pts.map(p => p.y), left = Math.min(...xs), top = Math.min(...ys);
+      const w = Math.max(0.5, Math.max(...xs) - left), h = Math.max(0.5, Math.max(...ys) - top);
+      const nodes = pts.map(p => { const nx = Math.max(0, Math.min(100, (p.x - left) / w * 100)), ny = Math.max(0, Math.min(100, (p.y - top) / h * 100)); return [nx, ny, nx, ny, nx, ny]; });
+      L.objects.push({ ...shapePreset('freeform'), x: left, y: top, width: w, height: h, pathClosed: true, pathNodes: nodes, color: LEVEL_TONES[0], outline: false, extrude: 10 });
+    }
+    selectOnlyObject(L.objects.length - 1); renderDesignLayers(); ensure3d();
+    if (typeof recordDocumentHistory === 'function') recordDocumentHistory();
+    scheduleLive();
+    status.textContent = 'Aus ' + lines.length + ' Linien und Bögen ' + (loops.length === 1 ? 'ist ein 3D-Körper' : 'sind ' + loops.length + ' 3D-Körper') + ' geworden (10 mm hoch). Höhe unter „Position & Größe“.';
+  }
+  function toLines() {
+    const L = layers[activeLayer], objs = selection().filter(o => o.type === 'shape' && !o.planeLine && !lineLike(o));
+    if (!objs.length) { status.textContent = 'In Linien: erst einen 3D-Körper wählen.'; return; }
+    const repl = new Map();
+    for (const o of objs) {
+      const color = '#1f2937', made = [];
+      for (const pts of sampleOutline(o)) {
+        if (pts.length < 3) continue;
+        const closed = near(pts[0], pts.at(-1), 0.05), raw = [];
+        const run = closed ? pts.slice(0, -1).concat([pts[0]]) : pts;
+        fitRun(run, raw);
+        let pieces = mergePieces(raw);
+        if (closed && pieces.length > 2) { const f = mergePieces([pieces.at(-1), pieces[0]]); if (f.length === 1) pieces = [f[0], ...pieces.slice(1, -1)]; }
+        if (closed) {
+          // gezeichnete Kontur liegt um die halbe Linienbreite innen: Stücke nach außen schieben
+          const xs = run.map(q => q.x), bw = Math.max(...xs) - Math.min(...xs);
+          const off = !(o.rotation % 360) && o.width > 1 ? Math.max(0, Math.min(1, (o.width - bw) / 2)) : (o.stroke ?? 0.7) / 2, poly = run.slice(0, -1);
+          const inPoly = q => { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const a = poly[i], b = poly[j]; if ((a.y > q.y) !== (b.y > q.y) && q.x < (b.x - a.x) * (q.y - a.y) / (b.y - a.y) + a.x) c = !c; } return c; };
+          for (const pc of pieces) {
+            if (pc.kind === 'line') {
+              const tx = pc.b.x - pc.a.x, ty = pc.b.y - pc.a.y, l = Math.hypot(tx, ty) || 1, m = { x: (pc.a.x + pc.b.x) / 2, y: (pc.a.y + pc.b.y) / 2 };
+              let nx = ty / l, ny = -tx / l;
+              if (inPoly({ x: m.x + nx * 0.05, y: m.y + ny * 0.05 })) { nx = -nx; ny = -ny; }
+              pc.a = { x: pc.a.x + nx * off, y: pc.a.y + ny * off }; pc.b = { x: pc.b.x + nx * off, y: pc.b.y + ny * off };
+            } else {
+              const ds = Math.hypot(pc.c.x - pc.s.x, pc.c.y - pc.s.y) || 1, grow = inPoly({ x: pc.s.x + (pc.c.x - pc.s.x) / ds * 0.05, y: pc.s.y + (pc.c.y - pc.s.y) / ds * 0.05 }) ? off : -off, r2 = pc.c.r + grow;
+              const mv = q => { const d = Math.hypot(q.x - pc.c.x, q.y - pc.c.y) || 1; return { x: pc.c.x + (q.x - pc.c.x) / d * r2, y: pc.c.y + (q.y - pc.c.y) / d * r2 }; };
+              pc.a = mv(pc.a); pc.b = mv(pc.b); pc.s = mv(pc.s); pc.c = { ...pc.c, r: r2 };
+            }
+          }
+        }
+        fixCorners(pieces, closed);
+        for (const p of pieces) { const ob = pieceObject(p, color); if (ob) made.push(ob); }
+      }
+      if (made.length) repl.set(o, made);
+    }
+    if (!repl.size) { status.textContent = 'In Linien: Kontur nicht gefunden.'; return; }
+    if (typeof recordDocumentHistory === 'function') recordDocumentHistory();
+    L.objects = L.objects.flatMap(o => repl.get(o) || [o]);
+    const made = [...repl.values()].flat();
+    selectOnlyObject(L.objects.indexOf(made[0]));
+    for (const o of made.slice(1)) extraShapes.add(o);
+    renderDesignLayers(); ensure3d();
+    if (typeof recordDocumentHistory === 'function') recordDocumentHistory();
+    scheduleLive();
+    status.textContent = 'In ' + made.length + ' Linien und Bögen zerlegt. Alle gewählt: „In 3D-Körper“ macht wieder einen Körper daraus.';
+  }
+  rail.append(
+    mk('Körper', 'In 3D-Körper umwandeln: gewählte Linien und Bögen einer geschlossenen Form werden ein Körper', tb('<path d="M4 9 12 5l8 4-8 4z"/><path d="M4 9v6l8 4 8-4V9M12 13v6" stroke="#1f6fe0"/>'), toSolid),
+    mk('Linien', 'In Linien umwandeln: gewählter Körper wird wieder zu Linien und Kreisbögen', tb('<path d="M4 18 10 6M10 6h8M18 6v7"/><path d="M18 13a5 5 0 0 1-5 5H7" stroke="#1f6fe0"/>'), toLines),
+    sep());
   // 3D-Farbeimer in der Leiste
   { const bucket = document.createElement('span');
     bucket.className = 'level-bucket';
@@ -24702,7 +24896,7 @@ const origo3d = (() => {
   function ensure3d() {
     applyLevel();
     for (const layer of layers) for (const object of layer.objects || []) {
-      if (object && object.type !== 'text' && !(object.extrude > 0) && !object.flat2d) object.extrude = DEFAULT_HEIGHT;
+      if (object && object.type !== 'text' && object.shape !== 'line' && object.shape !== 'chordArc' && !(object.extrude > 0) && !object.flat2d) object.extrude = DEFAULT_HEIGHT;
     }
     for (const element of layerStage.querySelectorAll('.layout-object')) {
       const object = layers[Number(element.dataset.layer)]?.objects[Number(element.dataset.object)];
