@@ -23695,7 +23695,7 @@ const origo3d = (() => {
           for (const points of parts) {
             if (points.length < 2) continue;
             const ring = cleanRing(points);
-            if (subDepth) { if (ring) erasers.push(subDepth === Infinity ? { ring, pk, xf, z0: -Infinity, z1: Infinity } : { ring, pk, xf, z0: zb, z1: zb + height }); continue; }
+            if (subDepth) { if (ring) erasers.push(subDepth === Infinity ? { ring, pk, xf, z0: -Infinity, z1: Infinity, white: true, tz0: zb, tz1: zb + height } : { ring, pk, xf, z0: zb, z1: zb + height }); continue; }
             // Geschlossene Formen sind immer Volumenkörper, auch ohne Füllung (dann in Linienfarbe)
             const span = Math.hypot(Math.max(...points.map(q => q[0])) - Math.min(...points.map(q => q[0])), Math.max(...points.map(q => q[1])) - Math.min(...points.map(q => q[1])));
             const closed = !!ring && Math.hypot(points[0][0] - points.at(-1)[0], points[0][1] - points.at(-1)[1]) < Math.max(0.5, ['freehand', 'freeform'].includes(object.shape) ? Math.max(4, span * 0.08) : 0.5);
@@ -23717,8 +23717,11 @@ const origo3d = (() => {
         const open = r => r.length > 1 && r[0][0] === r.at(-1)[0] && r[0][1] === r.at(-1)[1] ? r.slice(0, -1) : r;
         for (const b of bodies) {
           const bb = box(b.ring);
-          const hit = eb.map((e, k) => ({ ...e, k, z0: erasers[k].z0, z1: erasers[k].z1, pk: erasers[k].pk }))
-            .filter(e => e.pk === b.pk && e.z0 < b.z1 - 1e-6 && e.z1 > b.z0 + 1e-6 && e.box[0] < bb[2] && bb[0] < e.box[2] && e.box[1] < bb[3] && bb[1] < e.box[3]);
+          // Weiß: bohrt jedes Bauteil ganz durch, das die weiße Form (Z bis Z + Höhe) berührt
+          const touches = e => { try { return polygonClipping.intersection([ccw(b.ring).map(p => [p[0], p[1]])], e.poly).length > 0; } catch { return true; } };
+          const hit = eb.map((e, k) => ({ ...e, k, z0: erasers[k].z0, z1: erasers[k].z1, pk: erasers[k].pk, white: erasers[k].white, tz0: erasers[k].tz0, tz1: erasers[k].tz1 }))
+            .filter(e => e.pk === b.pk && e.z0 < b.z1 - 1e-6 && e.z1 > b.z0 + 1e-6 && e.box[0] < bb[2] && bb[0] < e.box[2] && e.box[1] < bb[3] && bb[1] < e.box[3] &&
+              (!e.white || (e.tz0 <= b.z1 + 1e-6 && e.tz1 >= b.z0 - 1e-6 && touches(e))));
           if (!hit.length) { cutBodies.push(b); continue; }
           // Körper in Höhenscheiben teilen: jede Scheibe verliert genau die Abzieh-Formen, deren Höhenbereich sie abdeckt
           const zs = [...new Set([b.z0, b.z1, ...hit.flatMap(e => [e.z0, e.z1]).filter(z => z > b.z0 + 1e-6 && z < b.z1 - 1e-6)])].sort((x, y) => x - y);
@@ -23758,7 +23761,14 @@ const origo3d = (() => {
           solid(ring, [], z0, z1, [1, 1, 1]);
           if (e.xf) xfTris(from, e.xf);
           const list = tris.splice(from);
-          cutters.push({ pk: e.pk, list, box: triBox(list), key: ringKey(ring) + '|' + z0 + '|' + z1 + '|' + (e.xf ? JSON.stringify(layers.find(l => l.plane && e.pk >= 0 && layers.indexOf(l) === e.pk)?.plane || null) : '') });
+          let tbox = null;
+          if (e.white) {
+            const f2 = tris.length;
+            solid(ring, [], e.xf ? -e.tz1 : e.tz0, e.xf ? -e.tz0 : e.tz1, [1, 1, 1]);
+            if (e.xf) xfTris(f2, e.xf);
+            tbox = triBox(tris.splice(f2));
+          }
+          cutters.push({ pk: e.pk, list, box: triBox(list), tbox, key: ringKey(ring) + '|' + z0 + '|' + z1 + '|' + (e.xf ? JSON.stringify(layers.find(l => l.plane && e.pk >= 0 && layers.indexOf(l) === e.pk)?.plane || null) : '') });
         }
       }
       for (const b of bodies) {
@@ -23768,7 +23778,8 @@ const origo3d = (() => {
         const hits = cutters.filter(c => c.pk !== b.pk);
         if (!hits.length) continue;
         let mine = tris.slice(from); const box = triBox(mine);
-        const use = hits.filter(c => boxHit(box, c.box));
+        const touch = (A, B) => [0, 1, 2].every(k => A[0][k] <= B[1][k] + 1e-6 && B[0][k] <= A[1][k] + 1e-6);
+        const use = hits.filter(c => boxHit(box, c.box) && (!c.tbox || touch(box, c.tbox)));
         if (!use.length) continue;
         try {
           // gleiche Eingabe wie beim letzten Mal: Ergebnis aus dem Zwischenspeicher
@@ -24288,7 +24299,7 @@ const origo3d = (() => {
     const toneName = n => n < LEVEL_TONES.length ? 'Stufe ' + (n + 1) : SUB_TONES[TONES[n]] === Infinity ? 'Weiß' : 'Rot ' + (n - LEVEL_TONES.length);
     const swatches = TONES.map((hex, n) => {
       const b = document.createElement('button'); b.type = 'button'; b.className = 'level-swatch' + (TONES[n] === '#ffffff' ? ' level-sub' : n === LEVEL_TONES.length + 1 ? ' level-red' : ''); b.style.background = hex;
-      b.title = TONES[n] === '#ffffff' ? 'Weiß: zieht Material ab, durch alle Formhöhen, nur dort wo Material ist' : n >= LEVEL_TONES.length ? toneName(n) + ': zieht Material ab, nur zwischen Z und Z + Höhe (in „Position & Größe“ frei einstellbar)' : 'Stufe ' + (n + 1) + (n === 0 ? ' (ganz unten)' : n === 5 ? ' (ganz oben)' : '');
+      b.title = TONES[n] === '#ffffff' ? 'Weiß: durchbohrt jedes Bauteil, das die weiße Form berührt (Z und Höhe unter „Position & Größe“)' : n >= LEVEL_TONES.length ? toneName(n) + ': zieht Material ab, nur zwischen Z und Z + Höhe (in „Position & Größe“ frei einstellbar)' : 'Stufe ' + (n + 1) + (n === 0 ? ' (ganz unten)' : n === 5 ? ' (ganz oben)' : '');
       b.setAttribute('aria-label', '3D-Farbeimer ' + toneName(n)); b.setAttribute('aria-pressed', 'false');
       b.onclick = () => {
         const wasActive = active >= 0;
@@ -24336,7 +24347,7 @@ const origo3d = (() => {
       down = null;
       const el = document.elementsFromPoint(e.clientX, e.clientY).find(x => x.classList?.contains('layout-object') && layerStage.contains(x));
       const o = el && layers[Number(el.dataset.layer)]?.objects[Number(el.dataset.object)];
-      if (o && o.type !== 'text') setTimeout(() => { paint([o], active); status.textContent = TONES[active] === '#ffffff' ? 'Weiß: zieht Material ab, wo es einen Körper trifft.' : active >= LEVEL_TONES.length ? toneName(active) + ': zieht Material zwischen Z und Z + Höhe ab. Beides unter „Position & Größe“ einstellen.' : 'Stufe ' + (active + 1) + ': liegt auf den dunkleren Bauteilen darunter. Dicke unter „Position & Größe“.'; }, 0);
+      if (o && o.type !== 'text') setTimeout(() => { paint([o], active); status.textContent = TONES[active] === '#ffffff' ? 'Weiß: durchbohrt jedes Bauteil, das die weiße Form berührt. Z und Höhe unter „Position & Größe“.' : active >= LEVEL_TONES.length ? toneName(active) + ': zieht Material zwischen Z und Z + Höhe ab. Beides unter „Position & Größe“ einstellen.' : 'Stufe ' + (active + 1) + ': liegt auf den dunkleren Bauteilen darunter. Dicke unter „Position & Größe“.'; }, 0);
     }, true);
     // Beenden mit Esc oder mit dem Mauszeiger (Auswahlwerkzeug)
     const stopPaint = () => { if (active < 0) return; active = -1; swatches.forEach(x => x.setAttribute('aria-pressed', 'false')); document.body.classList.remove('level-painting'); status.textContent = '3D-Farbeimer aus.'; };
@@ -24715,13 +24726,14 @@ const origo3d = (() => {
     zInput.readOnly = stacked;
     zInput.title = stacked ? 'Z ergibt sich aus der 3D-Farbe: das Bauteil liegt auf den dunkleren darunter' : 'Z: Abstand des Körpers über Z 0';
     const sphere = o.solid3d === 'sphere', sub = subDepthOf(o);
-    document.getElementById('objectDepthLabel').textContent = sub === Infinity ? 'Tiefe (mm)' : 'Höhe (mm)';
+    document.getElementById('objectDepthLabel').textContent = 'Höhe (mm)';
     if (document.activeElement !== depthInput) depthInput.value = sub ? '' : String(sphere ? Math.min(o.width, o.height) : o.extrude > 0 ? Math.round(o.extrude * 100) / 100 : 0);
-    if (sub === 1 && document.activeElement !== depthInput) depthInput.value = String(o.extrude > 0 ? Math.round(o.extrude * 100) / 100 : 10);
-    depthInput.placeholder = sub === Infinity ? 'durch' : '';
-    depthInput.disabled = sphere || sub === Infinity;
+    if (sub && document.activeElement !== depthInput) depthInput.value = String(o.extrude > 0 ? Math.round(o.extrude * 100) / 100 : 10);
+    depthInput.placeholder = '';
+    depthInput.disabled = sphere;
     if (sub === 1) zInput.title = 'Z: ab dieser Höhe über Z 0 wird Material abgezogen';
-    if (sub === Infinity) { zInput.value = ''; zInput.placeholder = '–'; zInput.readOnly = true; zInput.title = 'Weiß schneidet durch alle Formhöhen'; } else zInput.placeholder = '';
+    if (sub === Infinity) zInput.title = 'Weiß: jedes Bauteil, das die weiße Form zwischen Z und Z + Höhe berührt, wird ganz durchbohrt';
+    zInput.placeholder = '';
   }
   function afterXYZ() {
     if (typeof recordDocumentHistory === 'function') recordDocumentHistory();
