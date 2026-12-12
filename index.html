@@ -23781,46 +23781,50 @@ const origo3d = (() => {
           }
         }
       }
-      // Weiße Formen ziehen Material ab: nur dort, wo ein Körper ist, durch alle Höhen (echte Flächen-Subtraktion)
-      if (erasers.length && window.polygonClipping) {
-        const box = r => { const xs = r.map(p => p[0]), ys = r.map(p => p[1]); return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]; };
-        const eb = erasers.map(e => ({ poly: [ccw(e.ring).map(p => [p[0], p[1]])], box: box(e.ring) }));
-        const cutBodies = [];
-        const open = r => r.length > 1 && r[0][0] === r.at(-1)[0] && r[0][1] === r.at(-1)[1] ? r.slice(0, -1) : r;
-        for (const b of bodies) {
-          const bb = box(b.ring);
-          // Weiß: bohrt jedes Bauteil ganz durch, das die weiße Form (Z bis Z + Höhe) berührt
-          const touches = e => { try { return polygonClipping.intersection([ccw(b.ring).map(p => [p[0], p[1]])], e.poly).length > 0; } catch { return true; } };
-          const hit = eb.map((e, k) => ({ ...e, k, z0: erasers[k].z0, z1: erasers[k].z1, pk: erasers[k].pk, white: erasers[k].white, tz0: erasers[k].tz0, tz1: erasers[k].tz1 }))
-            .filter(e => e.pk === b.pk && e.z0 < b.z1 - 1e-6 && e.z1 > b.z0 + 1e-6 && e.box[0] < bb[2] && bb[0] < e.box[2] && e.box[1] < bb[3] && bb[1] < e.box[3] &&
-              (!e.white || (e.tz0 <= b.z1 + 1e-6 && e.tz1 >= b.z0 - 1e-6 && touches(e))));
-          if (!hit.length) { cutBodies.push(b); continue; }
-          // Körper in Höhenscheiben teilen: jede Scheibe verliert genau die Abzieh-Formen, deren Höhenbereich sie abdeckt
-          const zs = [...new Set([b.z0, b.z1, ...hit.flatMap(e => [e.z0, e.z1]).filter(z => z > b.z0 + 1e-6 && z < b.z1 - 1e-6)])].sort((x, y) => x - y);
-          const slabs = [];
-          for (let k = 0; k < zs.length - 1; k++) {
-            const s0 = zs[k], s1 = zs[k + 1], mid = (s0 + s1) / 2;
-            const active = hit.filter(e => e.z0 <= mid && e.z1 >= mid);
-            const key = active.map(e => e.k).join(',');
-            if (slabs.length && slabs.at(-1).key === key) slabs.at(-1).z1 = s1; else slabs.push({ z0: s0, z1: s1, active, key });
-          }
-          for (const sl of slabs) {
-            const slabHoles = b.holes.map(h => { const bottom = b.z1 - h.depth; const d = sl.z1 - Math.max(sl.z0, bottom); return d > 1e-6 ? { ring: h.ring, depth: d } : null; }).filter(Boolean);
-            const base = { ...b, z0: sl.z0, z1: sl.z1 };
-            if (!sl.active.length) { cutBodies.push({ ...base, holes: slabHoles }); continue; }
-            let result;
-            try { result = polygonClipping.difference([ccw(b.ring).map(p => [p[0], p[1]])], ...sl.active.map(e => e.poly)); } catch { cutBodies.push({ ...base, holes: slabHoles }); continue; }
-            for (const poly of result) {
-              const outer = open(poly[0]), inner = poly.slice(1).map(open).filter(r => r.length >= 3);
-              if (outer.length < 3 || Math.abs(area(outer)) < 0.01) continue;
-              const holes = inner.map(r => ({ ring: r, depth: sl.z1 - sl.z0 }))
-                .concat(slabHoles.filter(h => inside(h.ring[0], outer) && !inner.some(r => inside(h.ring[0], r))));
-              cutBodies.push({ ...base, ring: outer, holes });
-            }
-          }
+      // Abziehen in derselben Ebene (Weiß, Rot, Wand-Innenraum): jeder Körper wird ein Stapel aus Höhenscheiben mit
+      // genauer Grundfläche. Zwischen den Scheiben entstehen keine inneren Flächen: Deckel nur dort, wo sich die
+      // Fläche ändert. So ist das Netz dicht und der Schnitt zeigt sauberes Material ohne Streifen.
+      const PC = window.polygonClipping;
+      const boxOf = r => { const xs = r.map(p => p[0]), ys = r.map(p => p[1]); return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]; };
+      const openR = r => r.length > 1 && r[0][0] === r.at(-1)[0] && r[0][1] === r.at(-1)[1] ? r.slice(0, -1) : r;
+      const polyOf = r => [ccw(r).map(p => [p[0], p[1]])];
+      const eb = erasers.map(e => ({ ...e, poly: polyOf(e.ring), box: boxOf(e.ring) }));
+      for (const b of bodies) {
+        const bb = boxOf(b.ring), base = [polyOf(b.ring)];
+        const touches = e => { try { return PC.intersection(base, e.poly).length > 0; } catch { return true; } };
+        const cuts = PC ? eb.filter(e => e.pk === b.pk && e.z0 < b.z1 - 1e-6 && e.z1 > b.z0 + 1e-6 && e.box[0] < bb[2] && bb[0] < e.box[2] && e.box[1] < bb[3] && bb[1] < e.box[3] &&
+          (!e.white || (e.tz0 <= b.z1 + 1e-6 && e.tz1 >= b.z0 - 1e-6 && touches(e)))) : [];
+        // Löcher des Körpers selbst (z. B. Wand innen): von oben um ihre Tiefe
+        for (const h of b.holes) cuts.push({ poly: polyOf(h.ring), z0: Math.max(b.z0, b.z1 - h.depth), z1: b.z1 });
+        if (!cuts.length) { b.stack = [{ z0: b.z0, z1: b.z1, mp: base }]; continue; }
+        const zs = [...new Set([b.z0, b.z1, ...cuts.flatMap(e => [e.z0, e.z1]).filter(z => z > b.z0 + 1e-6 && z < b.z1 - 1e-6)])].sort((x, y) => x - y);
+        const stack = [];
+        for (let k = 0; k < zs.length - 1; k++) {
+          const s0 = zs[k], s1 = zs[k + 1], mid = (s0 + s1) / 2;
+          const active = cuts.filter(e => e.z0 <= mid && e.z1 >= mid), key = active.map(e => cuts.indexOf(e)).join(',');
+          if (stack.length && stack.at(-1).key === key) { stack.at(-1).z1 = s1; continue; }
+          let mp = base;
+          if (active.length) { try { mp = PC.difference(base, ...active.map(e => e.poly)); } catch { mp = base; } }
+          stack.push({ z0: s0, z1: s1, mp, key });
         }
-        bodies.length = 0; bodies.push(...cutBodies);
+        b.stack = stack;
       }
+      const cleanMp = mp => mp.map(poly => poly.map(openR).filter(r => r.length >= 3)).filter(poly => poly.length && Math.abs(area(poly[0])) > 0.005);
+      const emitStack = (stack, color, simp) => {
+        const S = stack.map(s => ({ ...s, mp: cleanMp(s.mp).map(poly => simp ? poly.map(r => simplifyRing(r)).filter(r => r.length >= 3) : poly) }));
+        for (let k = 0; k < S.length; k++) {
+          const { z0, z1, mp } = S[k];
+          if (!mp.length) continue;
+          for (const poly of mp) { walls(ccw(poly[0]), z0, z1, color); for (const h of poly.slice(1)) walls(cw(h), z0, z1, color); }
+          const cap = (other, z, up) => {
+            let res = mp;
+            if (other && other.length && PC) { try { res = cleanMp(PC.difference(mp, other)); } catch { res = mp; } }
+            for (const poly of res) face(ccw(poly[0]), poly.slice(1).map(cw), z, up, color);
+          };
+          cap(S[k - 1]?.mp, z0, false);
+          cap(S[k + 1]?.mp, z1, true);
+        }
+      };
       // Abzieh-Formen anderer Ebenen als 3D-Körper (Weiß: weit über alle Bauteile hinaus)
       const cutters = [];
       if (erasers.some(e => bodies.some(b => b.pk !== e.pk))) {
@@ -23845,7 +23849,7 @@ const origo3d = (() => {
       }
       for (const b of bodies) {
         const from = tris.length;
-        solid(b.ring, b.holes, b.z0, b.z1, b.color);
+        emitStack(b.stack, b.color, false);
         if (b.xf) xfTris(from, b.xf);
         const hits = cutters.filter(c => c.pk !== b.pk);
         if (!hits.length) continue;
@@ -23855,12 +23859,11 @@ const origo3d = (() => {
         if (!use.length) continue;
         try {
           // gleiche Eingabe wie beim letzten Mal: Ergebnis aus dem Zwischenspeicher
-          const ring = simplifyRing(b.ring), holes = b.holes.map(h => ({ ring: simplifyRing(h.ring), depth: h.depth }));
-          const key = ringKey(ring) + '#' + holes.map(h => ringKey(h.ring) + ':' + h.depth).join('/') + '#' + b.z0 + ',' + b.z1 + '#' + b.color + '#' + (b.xf ? b.xf.key : '') + '#' + use.map(c => c.key).join('&');
+          const key = b.stack.map(s => s.z0 + ',' + s.z1 + ':' + s.mp.map(poly => poly.map(r => ringKey(simplifyRing(openR(r)))).join('/')).join('|')).join('#') + '#' + b.color + '#' + (b.xf ? b.xf.key : '') + '#' + use.map(c => c.key).join('&');
           let out = csgCache.get(key);
           if (!out) {
             tris.length = from;
-            solid(ring, holes, b.z0, b.z1, b.color);
+            emitStack(b.stack, b.color, true);
             if (b.xf) xfTris(from, b.xf);
             let polys = trisToPolys(tris.slice(from));
             for (const c of use) polys = csgSubtract(polys, trisToPolys(c.list).map(p => ({ ...p, color: b.color })));
