@@ -23471,6 +23471,7 @@ body:not(.text-active) #format > .text-tools { display: none !important; }
 const origo3d = (() => {
   const ns = 'http://www.w3.org/2000/svg';
   const px = 96 / 25.4;
+  const sampleCache = new Map();
   const plate = 0; // keine Grundplatte: das Blatt ist nur das Zeichenblatt (Draufsicht) und verschwindet in 3D
   // 3D-Farbeimer: 6 Blautöne = 6 Stufen. Dunkelstes Blau unten, je heller desto höher (gestapelt).
   const LEVEL_TONES = ['#0b2545', '#13315c', '#1f4e8c', '#2f6fbf', '#5b9bd5', '#a9cdf0'];
@@ -23699,16 +23700,23 @@ const origo3d = (() => {
         if (!svg) continue;
         const rootInverse = svg.getScreenCTM()?.inverse();
         const sample = el => {
+          const matrix = rootInverse ? rootInverse.multiply(el.getScreenCTM()) : el.getCTM();
+          // Abtasten ist teuer (iPad): gleiche Kontur an gleicher Stelle aus dem Zwischenspeicher
+          const attrs = [...el.attributes].map(a => a.name + '=' + a.value).join(';');
+          const ckey = el.tagName + '|' + attrs + '|' + (matrix ? [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f].map(v => v.toFixed(4)).join(',') : '') + '|' + px + '|' + H;
+          const hit = sampleCache.get(ckey);
+          if (hit) return hit.map(q => q.slice());
           let length = 0;
           try { length = el.getTotalLength(); } catch { return []; }
           if (!(length > 0)) return [];
-          const matrix = rootInverse ? rootInverse.multiply(el.getScreenCTM()) : el.getCTM();
-          const steps = Math.min(1500, Math.max(8, Math.ceil(length / (px * 0.5))));
+          const steps = Math.min(800, Math.max(8, Math.ceil(length / px)));
           const points = [];
           for (let i = 0; i <= steps; i++) {
             const pt = el.getPointAtLength(length * i / steps).matrixTransform(matrix);
             points.push([pt.x / px, H - pt.y / px]);
           }
+          if (sampleCache.size > 3000) sampleCache.clear();
+          sampleCache.set(ckey, points.map(q => q.slice()));
           return points;
         };
         // Körper anlegen: voll oder als Wand; reines Schwarz etwas aufhellen, damit die Schattierung sichtbar bleibt
